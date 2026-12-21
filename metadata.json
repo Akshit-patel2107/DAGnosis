@@ -1,0 +1,6 @@
+{
+  "name": "DAGnosis — Incident Intelligence Workbench",
+  "description": "Read-only, zero-trust AI Incident Intelligence Agentic Framework for modern data platforms with causal DAG analysis, prompt-injection quarantine, secret masking, epistemic calibration, and downloadable Python repository.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

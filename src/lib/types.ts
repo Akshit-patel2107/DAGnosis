@@ -1,0 +1,247 @@
+export type SeverityLevel = 'P0' | 'P1' | 'P2' | 'P3' | 'NONE';
+
+export type DiagnosisStatus =
+  | 'CONFIRMED'
+  | 'PROBABLE'
+  | 'FALSE_ALARM'
+  | 'INSUFFICIENT_EVIDENCE';
+
+export type HumanDecision = 'PENDING' | 'APPROVE' | 'REJECT' | 'SEND_BACK';
+
+export type AnalysisMode = 'GEMINI_STRUCTURED' | 'DETERMINISTIC_OFFLINE';
+
+export interface DiffChange {
+  file_path: string;
+  removed_lines: string[];
+  added_lines: string[];
+  risk_signals: string[];
+}
+
+export interface EvidenceArtifact {
+  evidence_id: string;
+  source_path: string;
+  artifact_type: string;
+  event_time: string | null;
+  alert_time: string | null;
+  sha256_hash: string;
+  raw_excerpt: string;
+  masked_excerpt: string;
+  redaction_counts: Record<string, number>;
+  error_count: number;
+  risk_signals: string[];
+  diff_changes: DiffChange[];
+  injection_detected: boolean;
+  injection_patterns: string[];
+  quarantined_payload: string | null;
+}
+
+export interface ClassificationResult {
+  is_genuine_incident: boolean;
+  severity: SeverityLevel;
+  failure_domain: string;
+  false_alarm_reason: string | null;
+  maintenance_window_active: boolean;
+  suppression_matched: boolean;
+  baseline_anomaly_score: number;
+  summary: string;
+}
+
+export interface Hypothesis {
+  hypothesis_id: string;
+  title: string;
+  failure_domain: string;
+  proposed_root_node: string;
+  supporting_evidence_ids: string[];
+  contradicting_evidence_ids: string[];
+  initial_confidence: number;
+  revised_confidence: number;
+  critic_verdict: 'SURVIVED' | 'WEAKENED' | 'FALSIFIED' | 'INSUFFICIENT_DATA';
+  critic_notes: string;
+}
+
+export interface CausalNode {
+  node_id: string;
+  label: string;
+  node_type: string;
+  role: 'ROOT_CAUSE' | 'CASCADING_SYMPTOM' | 'DECOY_ALERT' | 'UPSTREAM_CONTEXT' | 'UNKNOWN';
+  event_time: string | null;
+  alert_time: string | null;
+  evidence_ids: string[];
+  betweenness_centrality: number;
+  out_degree: number;
+  in_degree: number;
+  temporal_rank: number;
+  anomaly_hits: number;
+}
+
+export interface CausalEdge {
+  source: string;
+  target: string;
+  relationship: string;
+  temporal_delta_seconds: number | null;
+  is_causal_path: boolean;
+}
+
+export interface CausalChainStep {
+  order: number;
+  node_id: string;
+  event_time: string | null;
+  alert_time: string | null;
+  description: string;
+  evidence_ids: string[];
+}
+
+export interface SupportingEvidenceCitation {
+  evidence_id: string;
+  source_path: string;
+  claim: string;
+  masked_excerpt: string;
+  sha256_hash: string;
+}
+
+export interface MissingEvidenceItem {
+  artifact_name: string;
+  category: string;
+  reason_needed: string;
+  how_to_collect_readonly: string;
+  blocking_confidence: boolean;
+}
+
+export interface RemediationStep {
+  order: number;
+  action: string;
+  owner_role: string;
+  reversible: boolean;
+  estimated_minutes: number;
+}
+
+export interface RemediationPlan {
+  summary: string;
+  risk_level: 'LOW' | 'MEDIUM' | 'HIGH';
+  blast_radius: string;
+  pre_checks: string[];
+  steps: RemediationStep[];
+  validation_approach: string[];
+  rollback_plan: string;
+  read_only_guarantee: string;
+}
+
+export interface SecurityAuditSummary {
+  total_artifacts_scanned: number;
+  total_secrets_redacted: number;
+  redactions_by_category: Record<string, number>;
+  prompt_injections_quarantined: number;
+  flagged_evidence_ids: string[];
+  read_only_mode_enforced: boolean;
+}
+
+export interface HumanApprovalGate {
+  status: HumanDecision;
+  reviewer: string | null;
+  decision_timestamp: string | null;
+  rationale: string;
+  allowed_decisions: HumanDecision[];
+}
+
+export interface AuditLogEntry {
+  incident_id: string;
+  previous_status: HumanDecision;
+  new_status: HumanDecision;
+  reviewer: string;
+  rationale: string;
+  revision: number;
+  timestamp: string;
+}
+
+export interface DiagnosisResult {
+  status: DiagnosisStatus;
+  root_cause: string;
+  confidence: number;
+  confidence_calibration_notes: string;
+  causal_chain: CausalChainStep[];
+  supporting_evidence: SupportingEvidenceCitation[];
+  decoy_symptoms_eliminated: string[];
+  missing_evidence: MissingEvidenceItem[];
+}
+
+export interface ApprovalPackage {
+  schema_version: string;
+  incident_id: string;
+  revision: number;
+  generated_at: string;
+  analysis_mode: AnalysisMode;
+  classification: ClassificationResult;
+  diagnosis: DiagnosisResult;
+  hypotheses: Hypothesis[];
+  causal_graph_nodes: CausalNode[];
+  causal_graph_edges: CausalEdge[];
+  remediation: RemediationPlan;
+  security_audit: SecurityAuditSummary;
+  human_gate: HumanApprovalGate;
+}
+
+export interface TraceEntry {
+  step_index: number;
+  timestamp: string;
+  stage: string;
+  hypothesis_id: string | null;
+  tool_called: string;
+  sanitized_query: string;
+  evidence_ids_retrieved: string[];
+  critic_verdict: string | null;
+  confidence_delta: number;
+  notes: string;
+}
+
+export interface UsageDeclaration {
+  incident_id: string;
+  model_name: string;
+  model_version: string;
+  analysis_mode: AnalysisMode;
+  temperature: number;
+  seed: number;
+  prompt_version: string;
+  prompt_hashes: Record<string, string>;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  llm_call_count: number;
+  tool_call_count: number;
+  external_services: string[];
+  total_latency_ms: number;
+  timestamp: string;
+}
+
+export interface InvestigationResponse {
+  package: ApprovalPackage;
+  usage: UsageDeclaration;
+  trace: TraceEntry[];
+  artifacts: EvidenceArtifact[];
+  auditLog: AuditLogEntry[];
+  markdown: string;
+  jsonl: string;
+}
+
+export interface IncidentSummary {
+  id: string;
+  title: string;
+  severity: SeverityLevel;
+  summary: string;
+  fileCount: number;
+}
+
+export interface RepoFileEntry {
+  path: string;
+  size: number;
+  extension: string;
+}
+
+export interface SanitizationResult {
+  maskedText: string;
+  quarantinedText: string;
+  sha256Hash: string;
+  redactionCounts: Record<string, number>;
+  totalRedactions: number;
+  injectionDetected: boolean;
+  injectionPatterns: string[];
+}
