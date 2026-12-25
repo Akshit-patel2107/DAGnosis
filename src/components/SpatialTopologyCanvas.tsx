@@ -61,7 +61,6 @@ export function SpatialTopologyCanvas({
     setSelectedId(root?.node_id ?? null);
   }, [nodes]);
 
-  // Architectural branching layout: root left, cascading stack middle-right, decoys lower-center
   const positioned = useMemo<PositionedNode[]>(() => {
     if (nodes.length === 0) return [];
     const rootNode = nodes.find((n) => n.role === 'ROOT_CAUSE') ?? nodes[0];
@@ -89,19 +88,19 @@ export function SpatialTopologyCanvas({
       };
     };
 
-    const result: PositionedNode[] = [toItem(rootNode, 200, 250)];
+    const result: PositionedNode[] = [toItem(rootNode, 195, 250)];
 
     cascading.forEach((n, idx) => {
       const cCount = cascading.length;
       const t = cCount === 1 ? 0.5 : idx / (cCount - 1);
-      const x = cCount === 1 ? 610 : idx % 2 === 0 ? 545 : 700;
-      const spanY = Math.min(280, Math.max(120, (cCount - 1) * 140));
-      const y = 230 - spanY / 2 + t * spanY;
+      const x = cCount === 1 ? 610 : idx % 2 === 0 ? 545 : 705;
+      const spanY = Math.min(285, Math.max(120, (cCount - 1) * 140));
+      const y = 228 - spanY / 2 + t * spanY;
       result.push(toItem(n, Math.min(820, x), Math.max(105, Math.min(395, y))));
     });
 
     decoys.forEach((n, idx) => {
-      result.push(toItem(n, Math.min(680, 210 + idx * 220), Math.max(465, 480 - Math.floor(idx / 2) * 68)));
+      result.push(toItem(n, Math.min(720, 220 + idx * 230), Math.max(465, 482 - Math.floor(idx / 2) * 68)));
     });
 
     return result;
@@ -160,40 +159,54 @@ export function SpatialTopologyCanvas({
         dragging ? 'cursor-grabbing' : 'cursor-grab'
       }`}
     >
-      {/* Subtle low-opacity emerald/slate topographic contour lines (SVG, no polka dots) */}
+      {/* Low-opacity emerald dot-matrix topographic contour field + crisp pin markers */}
       <svg
         viewBox="0 0 1000 580"
         preserveAspectRatio="none"
-        className="pointer-events-none absolute inset-0 w-full h-full opacity-[0.14]"
+        className="pointer-events-none absolute inset-0 w-full h-full opacity-[0.22]"
         aria-hidden="true"
       >
+        <defs>
+          <pattern id="emerald-dot-matrix" width="22" height="22" patternUnits="userSpaceOnUse">
+            <circle cx="1.5" cy="1.5" r="0.8" fill="rgba(20, 241, 149, 0.28)" />
+          </pattern>
+        </defs>
+        <rect width="1000" height="580" fill="url(#emerald-dot-matrix)" opacity="0.45" />
         <path
           d="M-40 420 C 160 360, 290 460, 510 380 S 830 240, 1050 310"
           fill="none"
           stroke="#14F195"
           strokeWidth="0.7"
+          strokeDasharray="2 4"
         />
         <path
           d="M-40 365 C 180 305, 330 410, 535 320 S 840 190, 1050 250"
           fill="none"
           stroke="#14F195"
-          strokeWidth="0.6"
+          strokeWidth="0.65"
         />
         <path
           d="M-40 310 C 190 250, 355 360, 560 270 S 850 150, 1050 205"
           fill="none"
-          stroke="rgba(255,255,255,0.45)"
+          stroke="rgba(255,255,255,0.4)"
           strokeWidth="0.5"
         />
         <path
           d="M-40 480 C 200 430, 360 510, 620 430 S 870 320, 1050 375"
           fill="none"
-          stroke="rgba(255,255,255,0.35)"
+          stroke="rgba(255,255,255,0.3)"
           strokeWidth="0.5"
         />
+        {/* Crisp topographic survey pin markers */}
+        {positioned.map((p) => (
+          <g key={`pin-${p.node.node_id}`} opacity="0.55">
+            <line x1={p.x - 5} y1={p.y} x2={p.x + 5} y2={p.y} stroke="#14F195" strokeWidth="0.6" />
+            <line x1={p.x} y1={p.y - 5} x2={p.x} y2={p.y + 5} stroke="#14F195" strokeWidth="0.6" />
+          </g>
+        ))}
       </svg>
 
-      {/* Subtle corner metadata & minimal zoom controls */}
+      {/* Top metadata & minimal zoom controls */}
       <div className="absolute top-4 left-4 z-10 pointer-events-none font-mono text-[10px] tracking-[0.12em] uppercase text-[#8A9099] flex items-center gap-2.5">
         <span>{nodes.length} nodes</span>
         <span className="text-white/20">/</span>
@@ -204,7 +217,7 @@ export function SpatialTopologyCanvas({
           return displayCount > 0 ? (
             <>
               <span className="text-white/20">/</span>
-              <span className="text-[#D99B26]">
+              <span className="text-[#FFB020]">
                 {displayCount} {displayCount === 1 ? 'decoy' : 'decoys'} severed
               </span>
             </>
@@ -295,6 +308,7 @@ export function SpatialTopologyCanvas({
 
               const energized = isNodeLit(src) && isNodeLit(dst);
               const isCausal = edge.is_causal_path && !dst.isDecoy;
+              const edgeLabel = `${edge.relationship}${edge.temporal_delta_seconds !== null ? ` +${edge.temporal_delta_seconds}s` : ''}`;
 
               return (
                 <g
@@ -302,46 +316,42 @@ export function SpatialTopologyCanvas({
                   opacity={energized ? 1 : 0.18}
                   style={{ transition: 'opacity 280ms ease' }}
                 >
-                  {/* 1px hairline Bezier filament */}
                   <path
                     d={pathD}
                     fill="none"
-                    stroke={isCausal ? 'rgba(20, 241, 149, 0.42)' : 'rgba(138, 144, 153, 0.35)'}
+                    stroke={isCausal ? 'rgba(20, 241, 149, 0.44)' : 'rgba(138, 144, 153, 0.32)'}
                     strokeWidth={isCausal ? 1.15 : 0.9}
                     strokeDasharray={isCausal ? undefined : '4 5'}
                     className={isCausal ? 'trace-draw' : undefined}
                     style={{ animationDelay: `${idx * 120}ms` }}
                   />
-                  {/* Delicate traveling 1px light trace */}
                   {isCausal && energized && (
                     <path
                       d={pathD}
                       fill="none"
-                      stroke="#E54814"
+                      stroke="#FF4D00"
                       strokeWidth="1.25"
                       className="trace-pulse"
                     />
                   )}
-                  {/* Tiny pin endpoints */}
                   <circle
                     cx={verticalStack ? src.x : src.x + 118}
                     cy={verticalStack ? src.y + (dst.y > src.y ? 44 : -44) : src.y}
                     r="2"
                     fill={isCausal ? '#14F195' : '#5B616A'}
                   />
-                  {/* Minimal bare monospace lag tick (no glowing capsule) */}
                   <text
                     x={midX}
                     y={midY}
                     textAnchor="middle"
-                    className="font-mono text-[9.5px] tabular-nums"
+                    className="font-mono text-[9px] tabular-nums"
                     fill={isCausal ? '#8A9099' : '#5B616A'}
                     paintOrder="stroke"
                     stroke="#0D1012"
                     strokeWidth="6"
                     strokeLinejoin="round"
                   >
-                    {edge.temporal_delta_seconds !== null ? `+${edge.temporal_delta_seconds}s` : 'LINK'}
+                    {edgeLabel}
                   </text>
                 </g>
               );
@@ -363,23 +373,21 @@ export function SpatialTopologyCanvas({
                   type="button"
                   onClick={() => setSelectedId(p.node.node_id)}
                   style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                  className={`module-enter arch-module absolute -translate-x-1/2 -translate-y-1/2 w-[236px] text-left rounded-[5px] pl-4 pr-3.5 py-3.5 transition-all duration-200 cursor-pointer ${
+                  className={`module-enter arch-module absolute -translate-x-1/2 -translate-y-1/2 w-[240px] text-left rounded-[5px] pl-4 pr-3.5 py-3.5 transition-all duration-200 cursor-pointer ${
                     isSelected
                       ? 'border-white/30 -translate-y-[calc(50%+2px)]'
                       : 'hover:border-white/25 hover:-translate-y-[calc(50%+2px)]'
                   } ${lit ? 'opacity-100' : 'opacity-25'}`}
                 >
-                  {/* 2px surgical vermilion indicator strip */}
                   <span
-                    className="absolute left-0 top-0 bottom-0 w-[2px] bg-[#E54814] rounded-l-[5px]"
+                    className="absolute left-0 top-0 bottom-0 w-[2px] bg-[#FF4D00] rounded-l-[5px]"
                     aria-hidden="true"
                   />
                   <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-[0.13em] text-[#E54814]">
-                      {/* Subtle optical geometric emblem (no fireball/halo) */}
+                    <span className="inline-flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-[0.13em] text-[#FF4D00]">
                       <span className="relative inline-flex items-center justify-center w-3.5 h-3.5">
-                        <span className="absolute inset-0 rounded-full border border-[#E54814]/55" />
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#E54814]" />
+                        <span className="absolute inset-0 rounded-full border border-[#FF4D00]/65" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#FF4D00]" />
                       </span>
                       Root Cause · #{p.node.temporal_rank}
                     </span>
@@ -391,7 +399,7 @@ export function SpatialTopologyCanvas({
                     {p.primaryLabel}
                   </div>
                   <div className="font-mono text-[10px] text-[#8A9099] truncate mt-0.5">
-                    {p.secondaryLabel}
+                    {p.secondaryLabel} · c {p.node.betweenness_centrality.toFixed(2)}
                   </div>
                   <div className="flex items-center justify-between mt-3 pt-2 border-t border-white/[0.07] font-mono text-[9.5px] text-[#8A9099] tabular-nums">
                     <span>E {fmtUtcShort(p.node.event_time)}</span>
@@ -409,14 +417,14 @@ export function SpatialTopologyCanvas({
                   type="button"
                   onClick={() => setSelectedId(p.node.node_id)}
                   style={{ left: `${leftPct}%`, top: `${topPct}%`, animationDelay: `${idx * 80}ms` }}
-                  className={`module-enter absolute -translate-x-1/2 -translate-y-1/2 w-[204px] text-left rounded-[4px] px-3.5 py-2.5 border border-dashed transition-all duration-200 cursor-pointer ${
+                  className={`module-enter absolute -translate-x-1/2 -translate-y-1/2 w-[208px] text-left rounded-[4px] px-3.5 py-2.5 border border-dashed transition-all duration-200 cursor-pointer ${
                     isSelected
                       ? 'border-white/35 bg-[#141618]/90'
                       : 'border-white/[0.16] bg-[#0E1012]/70 hover:border-white/30'
                   } ${lit ? 'opacity-72' : 'opacity-20'}`}
                 >
                   <div className="flex items-center justify-between gap-2 font-mono text-[9px] uppercase tracking-[0.13em] text-[#8A9099]">
-                    <span>Decoy · Severed</span>
+                    <span>Decoy / Severed</span>
                     <span>#{p.node.temporal_rank}</span>
                   </div>
                   <div className="font-display text-xs font-medium text-[#8A9099] line-through truncate mt-1">
@@ -433,7 +441,7 @@ export function SpatialTopologyCanvas({
                 type="button"
                 onClick={() => setSelectedId(p.node.node_id)}
                 style={{ left: `${leftPct}%`, top: `${topPct}%`, animationDelay: `${idx * 80}ms` }}
-                className={`module-enter arch-module absolute -translate-x-1/2 -translate-y-1/2 w-[228px] text-left rounded-[4px] px-3.5 py-2.5 transition-all duration-200 cursor-pointer ${
+                className={`module-enter arch-module absolute -translate-x-1/2 -translate-y-1/2 w-[230px] text-left rounded-[4px] px-3.5 py-2.5 transition-all duration-200 cursor-pointer ${
                   isSelected
                     ? 'border-[#14F195]/55 -translate-y-[calc(50%+2px)]'
                     : 'hover:border-white/25 hover:-translate-y-[calc(50%+2px)]'
@@ -445,7 +453,7 @@ export function SpatialTopologyCanvas({
                     #{p.node.temporal_rank}{' '}
                     {p.node.role === 'CASCADING_SYMPTOM' || p.node.in_degree > 0 ? 'Cascade' : 'Context'}
                   </span>
-                  <span className="tabular-nums text-[#D99B26]">
+                  <span className="tabular-nums text-[#FFB020]">
                     {p.lagS !== null ? `+${p.lagS}s` : '—'}
                   </span>
                 </div>
@@ -454,7 +462,7 @@ export function SpatialTopologyCanvas({
                 </div>
                 <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-white/[0.06] font-mono text-[9.5px] text-[#8A9099] tabular-nums">
                   <span className="truncate">{p.secondaryLabel}</span>
-                  <span>c {p.node.betweenness_centrality.toFixed(2)}</span>
+                  <span>c {p.node.betweenness_centrality.toFixed(2)} · {p.node.anomaly_hits}h</span>
                 </div>
               </button>
             );
@@ -462,16 +470,16 @@ export function SpatialTopologyCanvas({
         </div>
       </div>
 
-      {/* Subtle Floating Frosted Node Inspection Popover */}
+      {/* Floating Frosted Glass Node HUD Popover */}
       {selectedPos && (
-        <div className="arch-panel absolute bottom-4 right-4 z-20 w-[268px] rounded-[6px] p-3.5 text-xs hidden md:block">
+        <div className="arch-panel absolute bottom-4 right-4 z-20 w-[280px] rounded-[6px] p-3.5 text-xs hidden md:block">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="micro-label text-[#8A9099]">
                 {selectedPos.isRoot
                   ? 'Root Cause Module'
                   : selectedPos.isDecoy
-                    ? 'Eliminated Decoy'
+                    ? 'Decoy / Severed'
                     : 'Node Telemetry'}
               </div>
               <div className="font-display text-sm font-semibold text-[#F4F1EA] truncate mt-1">
@@ -487,25 +495,35 @@ export function SpatialTopologyCanvas({
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
-          <div className="grid grid-cols-3 gap-2 mt-3 pt-2.5 border-t border-white/[0.08] font-mono">
+          <div className="grid grid-cols-4 gap-2 mt-3 pt-2.5 border-t border-white/[0.08] font-mono">
             <div>
               <div className="text-[9px] text-[#8A9099] uppercase">Cent.</div>
               <div className="text-xs text-[#F4F1EA] tabular-nums mt-0.5">
-                {selectedPos.node.betweenness_centrality.toFixed(3)}
+                {selectedPos.node.betweenness_centrality.toFixed(2)}
               </div>
             </div>
             <div>
-              <div className="text-[9px] text-[#8A9099] uppercase">In/Out</div>
+              <div className="text-[9px] text-[#8A9099] uppercase">Deg</div>
               <div className="text-xs text-[#F4F1EA] tabular-nums mt-0.5">
-                {selectedPos.node.in_degree} / {selectedPos.node.out_degree}
+                {selectedPos.node.in_degree}/{selectedPos.node.out_degree}
+              </div>
+            </div>
+            <div>
+              <div className="text-[9px] text-[#8A9099] uppercase">Hits</div>
+              <div className="text-xs text-[#F4F1EA] tabular-nums mt-0.5">
+                {selectedPos.node.anomaly_hits}
               </div>
             </div>
             <div>
               <div className="text-[9px] text-[#8A9099] uppercase">Lag</div>
-              <div className="text-xs text-[#D99B26] tabular-nums mt-0.5">
+              <div className="text-xs text-[#FFB020] tabular-nums mt-0.5">
                 {selectedPos.lagS !== null ? `+${selectedPos.lagS}s` : '—'}
               </div>
             </div>
+          </div>
+          <div className="mt-2 font-mono text-[9.5px] text-[#8A9099] flex justify-between">
+            <span>E: {fmtUtcShort(selectedPos.node.event_time)}</span>
+            <span>A: {fmtUtcShort(selectedPos.node.alert_time)}</span>
           </div>
           {selectedPos.node.evidence_ids.length > 0 && (
             <div className="flex flex-wrap gap-1.5 mt-2.5 pt-2.5 border-t border-white/[0.08]">

@@ -2,6 +2,10 @@ node_modules/
 build/
 dist/
 coverage/
+outputs/
+runtime_incidents/
+__pycache__/
+*.pyc
 .DS_Store
 *.log
 .env*

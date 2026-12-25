@@ -6,17 +6,23 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Cpu,
   Download,
   FileCode2,
+  Lock,
   Play,
   RotateCcw,
+  Shield,
   ShieldAlert,
   ShieldCheck,
+  Sliders,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { BitemporalTimeline } from './components/BitemporalTimeline';
 import { ConfidenceArcGauge } from './components/ConfidenceArcGauge';
+import { ConfigModal } from './components/ConfigModal';
 import { CustomIncidentModal } from './components/CustomIncidentModal';
 import { DesignDocView } from './components/DesignDocView';
 import { DiffViewer } from './components/DiffViewer';
@@ -24,6 +30,8 @@ import { RepoExplorer } from './components/RepoExplorer';
 import { SecuritySandbox } from './components/SecuritySandbox';
 import { SpatialTopologyCanvas } from './components/SpatialTopologyCanvas';
 import { TraceUsageView } from './components/TraceUsageView';
+import { renderModelConfigMarkdown, SUPPORTED_GEMINI_MODELS } from './lib/dagnosisEngine';
+import { generateSyntheticIncidentBundle } from './lib/syntheticGenerator';
 import type {
   AuditLogEntry,
   HumanDecision,
@@ -31,8 +39,8 @@ import type {
   InvestigationResponse,
 } from './lib/types';
 
-type NavView = 'command' | 'security' | 'trace' | 'repo' | 'docs';
-type ExportKey = 'json' | 'md' | 'trace' | 'usage';
+type NavView = 'command' | 'evidence' | 'trace' | 'security' | 'docs' | 'usage' | 'repo';
+type ExportKey = 'json' | 'md' | 'trace' | 'usage' | 'config';
 
 const STAGES = ['Observe', 'Investigate', 'Diagnose', 'Recommend', 'Package'] as const;
 
@@ -58,13 +66,16 @@ export default function App() {
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
   const [selectedIncident, setSelectedIncident] = useState<string>('');
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
-  const [modelName, setModelName] = useState<string>('gemini-helium');
+  const [modelName, setModelName] = useState<string>(SUPPORTED_GEMINI_MODELS[0]);
+  const [temperature, setTemperature] = useState<number>(0.1);
+  const [seed, setSeed] = useState<number>(42);
   const [loading, setLoading] = useState(false);
   const [activeStage, setActiveStage] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [result, setResult] = useState<InvestigationResponse | null>(null);
   const [ingestOpen, setIngestOpen] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
 
   const [replayTimeMs, setReplayTimeMs] = useState<number | null>(null);
   const [focusedEvidenceId, setFocusedEvidenceId] = useState<string | null>(null);
@@ -77,7 +88,16 @@ export default function App() {
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
+  }, []);
+
+  const refreshStatus = useCallback(async () => {
+    const statusRes = await fetch('/api/status');
+    const statusData = await statusRes.json();
+    setGeminiConfigured(Boolean(statusData.geminiConfigured));
+    if (typeof statusData.modelName === 'string' && SUPPORTED_GEMINI_MODELS.includes(statusData.modelName)) {
+      setModelName(statusData.modelName);
+    }
   }, []);
 
   const refreshIncidents = useCallback(async () => {
@@ -99,15 +119,23 @@ export default function App() {
       setActiveStage(1);
       setReplayTimeMs(null);
       try {
-        const timer = setTimeout(() => setActiveStage(2), 600);
-        const timer2 = setTimeout(() => setActiveStage(3), 1800);
+        const timer1 = setTimeout(() => setActiveStage(2), 550);
+        const timer2 = setTimeout(() => setActiveStage(3), 1400);
+        const timer3 = setTimeout(() => setActiveStage(4), 2400);
         const res = await fetch('/api/investigate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ incidentId, seed: 42, feedback: feedbackText }),
+          body: JSON.stringify({
+            incidentId,
+            modelName,
+            temperature,
+            seed,
+            feedback: feedbackText,
+          }),
         });
-        clearTimeout(timer);
+        clearTimeout(timer1);
         clearTimeout(timer2);
+        clearTimeout(timer3);
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error ?? `Live Gemini investigation failed (${res.status}).`);
@@ -129,7 +157,7 @@ export default function App() {
         setLoading(false);
       }
     },
-    [showToast],
+    [modelName, seed, showToast, temperature],
   );
 
   useEffect(() => {
@@ -140,7 +168,9 @@ export default function App() {
         const statusData = await statusRes.json();
         if (!active) return;
         setGeminiConfigured(Boolean(statusData.geminiConfigured));
-        if (typeof statusData.modelName === 'string') setModelName(statusData.modelName);
+        if (typeof statusData.modelName === 'string' && SUPPORTED_GEMINI_MODELS.includes(statusData.modelName)) {
+          setModelName(statusData.modelName);
+        }
         if (list.length > 0) {
           setSelectedIncident(list[0].id);
         }
@@ -203,6 +233,30 @@ export default function App() {
     }
   }
 
+  async function handleQuickSyntheticTest() {
+    setError(null);
+    try {
+      const synth = generateSyntheticIncidentBundle(undefined, Date.now());
+      const res = await fetch('/api/incidents/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          incidentId: synth.incidentId,
+          title: synth.title,
+          files: synth.files,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? 'Failed to create synthetic test bundle.');
+      await refreshIncidents();
+      setSelectedIncident(data.incidentId);
+      setView('command');
+      await runInvestigation(data.incidentId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Synthetic test failed.');
+    }
+  }
+
   async function handleDeleteBundle(id: string) {
     if (!id) return;
     await fetch(`/api/incidents/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -212,8 +266,11 @@ export default function App() {
     showToast(`Removed bundle ${id}`);
   }
 
-  async function handleCopyEvidenceRef(evidenceId: string, sourcePath: string, hash?: string) {
-    const token = hash ? `[${evidenceId}: ${sourcePath} · sha256:${hash.slice(0, 10)}]` : `[${evidenceId}: ${sourcePath}]`;
+  async function handleCopyEvidenceRef(evidenceId: string, sourcePath: string, hash?: string, line?: number | null) {
+    const lineRef = line ? `:L${line}` : '';
+    const token = hash
+      ? `[${evidenceId}: ${sourcePath}${lineRef} · sha256:${hash.slice(0, 10)}]`
+      : `[${evidenceId}: ${sourcePath}${lineRef}]`;
     await navigator.clipboard.writeText(token);
     setCopiedId(evidenceId);
     showToast(`Copied citation ${evidenceId}`);
@@ -228,8 +285,10 @@ export default function App() {
       downloadFile(`${pkg.incident_id}_approval_package.md`, result.markdown, 'text/markdown');
     } else if (key === 'trace') {
       downloadFile(`${pkg.incident_id}_reasoning_trace.jsonl`, result.jsonl, 'application/x-ndjson');
-    } else {
+    } else if (key === 'usage') {
       downloadFile(`${pkg.incident_id}_usage_declaration.json`, JSON.stringify(result.usage, null, 2), 'application/json');
+    } else {
+      downloadFile(`${pkg.incident_id}_MODEL_CONFIG.md`, renderModelConfigMarkdown(result.usage), 'text/markdown');
     }
     setDownloadedKey(key);
     showToast(`Downloaded ${key.toUpperCase()}`);
@@ -256,11 +315,13 @@ export default function App() {
   const usage = result?.usage;
 
   const navItems: Array<{ id: NavView; label: string; icon: typeof Activity }> = [
-    { id: 'command', label: 'Topology', icon: Activity },
-    { id: 'security', label: 'Security', icon: ShieldCheck },
-    { id: 'trace', label: 'Trace & Audit', icon: CheckCircle2 },
-    { id: 'repo', label: 'Python Repo', icon: FileCode2 },
-    { id: 'docs', label: 'Design Doc', icon: BookOpen },
+    { id: 'command', label: 'Topology Workbench', icon: Activity },
+    { id: 'evidence', label: 'Evidence & Masking', icon: Lock },
+    { id: 'trace', label: 'Critic & Trace', icon: CheckCircle2 },
+    { id: 'security', label: 'Security & Read-Only Audit', icon: ShieldCheck },
+    { id: 'docs', label: 'Deliverables & Design Doc', icon: BookOpen },
+    { id: 'usage', label: 'Usage Declaration', icon: Cpu },
+    { id: 'repo', label: 'Source / README', icon: FileCode2 },
   ];
 
   const activeIncidentMeta = incidents.find((i) => i.id === selectedIncident);
@@ -270,14 +331,13 @@ export default function App() {
       <div className="film-grain" aria-hidden="true" />
 
       {/* Slim Matte Instrument Header Rail */}
-      <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#090B0C]/90 backdrop-blur-xl">
-        <div className="px-4 lg:px-5 h-[52px] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-4 min-w-0 shrink-0">
-            {/* Sharp Geometric Emblem */}
+      <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#08090A]/92 backdrop-blur-xl">
+        <div className="px-4 lg:px-5 h-[50px] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0 shrink-0">
             <div className="flex items-center gap-2 shrink-0">
               <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M3 4L13 8L3 12" fill="none" stroke="rgba(244,241,234,0.45)" strokeWidth="1.2" />
-                <rect x="1.5" y="2.5" width="3" height="3" fill="#E54814" />
+                <rect x="1.5" y="2.5" width="3" height="3" fill="#FF4D00" />
                 <rect x="11.5" y="6.5" width="3" height="3" fill="#14F195" />
                 <rect x="1.5" y="10.5" width="3" height="3" fill="#F4F1EA" />
               </svg>
@@ -286,52 +346,54 @@ export default function App() {
               </span>
             </div>
 
-            <nav className="hidden lg:flex items-center gap-0.5" aria-label="Workspace views">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = view === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setView(item.id)}
-                    className={`inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono rounded-[4px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      active
-                        ? 'bg-white/[0.08] text-[#F4F1EA]'
-                        : 'text-[#8A9099] hover:text-[#F4F1EA] hover:bg-white/[0.04]'
-                    }`}
-                  >
-                    <Icon className="w-3 h-3" />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </nav>
+            <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border border-[#14F195]/30 bg-[#14F195]/[0.06] font-mono text-[9.5px] tracking-[0.1em] uppercase text-[#14F195]">
+              <Shield className="w-3 h-3" />
+              READ-ONLY ZERO-TRUST
+            </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {/* Live Gemini Connection Status */}
-            <div
-              className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border border-white/[0.08] font-mono text-[10px] tracking-[0.06em] uppercase text-[#8A9099] whitespace-nowrap shrink-0"
-              title={
-                geminiConfigured === null
-                  ? 'Checking live Gemini status'
-                  : geminiConfigured
-                    ? `Connected to live ${usage?.model_version ?? modelName}`
-                    : 'GEMINI_API_KEY missing in Secrets'
-              }
+            {/* Live Gemini Connection Indicator (Never shows OFFLINE) */}
+            <button
+              type="button"
+              onClick={() => setConfigOpen(true)}
+              className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border border-white/[0.1] hover:border-white/25 font-mono text-[10px] tracking-[0.06em] uppercase text-[#8A9099] whitespace-nowrap shrink-0 cursor-pointer"
+              title="Configure Gemini model, seed, temperature, or session API key"
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  geminiConfigured ? 'bg-[#14F195]' : 'bg-[#E54814]'
+                  geminiConfigured ? 'bg-[#14F195]' : 'bg-[#FF4D00]'
                 }`}
               />
               {geminiConfigured === null
                 ? 'Checking…'
                 : geminiConfigured
-                  ? `Live · ${(usage?.model_version ?? modelName).replace(/^gemini-/, '')}`
-                  : 'Key Missing'}
-            </div>
+                  ? `LIVE · GEMINI CONNECTED`
+                  : 'API KEY REQUIRED'}
+            </button>
+
+            <label className="sr-only" htmlFor="model-selector">Gemini model</label>
+            <select
+              id="model-selector"
+              value={modelName}
+              onChange={(e) => setModelName(e.target.value)}
+              className="hidden xl:block rounded-[4px] border border-white/[0.1] bg-[#101214] px-2 py-1 font-mono text-[10.5px] text-[#F4F1EA] focus:outline-none focus:border-white/30 cursor-pointer"
+            >
+              {SUPPORTED_GEMINI_MODELS.map((m) => (
+                <option key={m} value={m} className="bg-[#101214]">
+                  {m}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setConfigOpen(true)}
+              aria-label="Open model and API key configuration"
+              className="p-1.5 rounded-[4px] border border-white/[0.1] text-[#8A9099] hover:text-[#F4F1EA] hover:border-white/25 cursor-pointer"
+            >
+              <Sliders className="w-3.5 h-3.5" />
+            </button>
 
             {incidents.length > 0 && (
               <div className="flex items-center gap-1 shrink-0">
@@ -346,7 +408,7 @@ export default function App() {
                     setActiveStage(0);
                     setView('command');
                   }}
-                  className="rounded-[4px] border border-white/[0.12] bg-[#101214] px-2.5 py-1.5 font-mono text-[11px] text-[#F4F1EA] focus:outline-none focus:border-white/30 cursor-pointer max-w-[210px]"
+                  className="rounded-[4px] border border-white/[0.12] bg-[#101214] px-2.5 py-1.5 font-mono text-[11px] text-[#F4F1EA] focus:outline-none focus:border-white/30 cursor-pointer max-w-[190px]"
                 >
                   {incidents.map((inc) => (
                     <option key={inc.id} value={inc.id} className="bg-[#101214]">
@@ -358,7 +420,7 @@ export default function App() {
                   type="button"
                   onClick={() => void handleDeleteBundle(selectedIncident)}
                   aria-label="Remove selected incident bundle"
-                  className="p-1.5 rounded-[4px] border border-white/[0.1] text-[#8A9099] hover:text-[#E54814] hover:border-[#E54814]/40 cursor-pointer"
+                  className="p-1.5 rounded-[4px] border border-white/[0.1] text-[#8A9099] hover:text-[#FF2A55] hover:border-[#FF2A55]/40 cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -371,7 +433,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-mono rounded-[4px] border border-white/[0.12] text-[#F4F1EA] hover:border-white/25 transition-colors whitespace-nowrap cursor-pointer"
             >
               <Upload className="w-3 h-3 text-[#14F195]" />
-              Ingest Bundle
+              New Bundle
             </button>
 
             {usage && (
@@ -384,7 +446,7 @@ export default function App() {
               type="button"
               onClick={() => void runInvestigation(selectedIncident)}
               disabled={loading || !selectedIncident}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[11px] font-mono uppercase tracking-[0.1em] font-semibold text-[#F4F1EA] bg-[#E54814] rounded-[4px] hover:bg-[#F0521E] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[11px] font-mono uppercase tracking-[0.1em] font-semibold text-[#F4F1EA] bg-[#FF4D00] rounded-[4px] hover:bg-[#FF6320] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Play className="w-3 h-3" />
               {loading ? 'Running…' : 'Run Investigation'}
@@ -392,81 +454,106 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Nav */}
-        <div className="md:hidden px-4 pb-2 flex items-center gap-1 overflow-x-auto">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setView(item.id)}
-              className={`px-2.5 py-1 text-[11px] font-mono rounded-[4px] whitespace-nowrap cursor-pointer ${
-                view === item.id ? 'bg-white/[0.08] text-[#F4F1EA]' : 'text-[#8A9099]'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+        {/* Workspace Navigation Rail */}
+        <nav
+          className="px-4 lg:px-5 h-[36px] border-t border-white/[0.06] flex items-center gap-1 overflow-x-auto"
+          aria-label="Workspace views"
+        >
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = view === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setView(item.id)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[10.5px] font-mono rounded-[4px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'bg-white/[0.08] text-[#F4F1EA]'
+                    : 'text-[#8A9099] hover:text-[#F4F1EA] hover:bg-white/[0.04]'
+                }`}
+              >
+                <Icon className="w-3 h-3" />
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
       </header>
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-[1680px] mx-auto px-4 lg:px-6 py-5 space-y-5">
         {error && (
-          <div className="border border-[#E54814]/45 bg-[#E54814]/10 text-[#FFD0C0] rounded-[5px] px-4 py-3 text-xs flex items-center justify-between gap-4">
+          <div className="border border-[#FF4D00]/45 bg-[#FF4D00]/10 text-[#FFD0C0] rounded-[5px] px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-4">
             <span>{error}</span>
-            <button type="button" onClick={() => setError(null)} className="font-mono underline shrink-0 cursor-pointer">
-              Dismiss
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {!geminiConfigured && (
+                <button
+                  type="button"
+                  onClick={() => setConfigOpen(true)}
+                  className="font-mono underline text-[#14F195] cursor-pointer"
+                >
+                  Configure Gemini Key
+                </button>
+              )}
+              <button type="button" onClick={() => setError(null)} className="font-mono underline cursor-pointer">
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 
         {view === 'repo' && <RepoExplorer />}
         {view === 'docs' && <DesignDocView />}
-        {view === 'security' &&
+        {(view === 'security' || view === 'evidence') && (
+          <SecuritySandbox
+            artifacts={result?.artifacts ?? []}
+            incidentId={selectedIncident}
+            pkg={pkg}
+            usage={usage}
+          />
+        )}
+        {(view === 'trace' || view === 'usage') &&
           (result ? (
-            <SecuritySandbox artifacts={result.artifacts} incidentId={selectedIncident} />
+            <TraceUsageView
+              trace={result.trace}
+              usage={result.usage}
+              jsonl={result.jsonl}
+              auditLog={result.auditLog}
+              hypotheses={pkg?.hypotheses}
+              citationVerification={pkg?.diagnosis.citation_verification}
+            />
           ) : (
             <div className="arch-panel rounded-[6px] p-12 text-center space-y-3">
-              <div className="micro-label text-[#8A9099]">No Active Investigation</div>
+              <div className="micro-label text-[#8A9099]">No Active Reasoning Run</div>
               <p className="text-sm text-[#F4F1EA]/80">
-                Ingest an incident bundle and run a live Gemini investigation to inspect per-artifact redaction and quarantine logs.
+                Load an unseen incident bundle or generate a synthetic test bundle and execute a live Gemini investigation to populate real token counts, citation checks, and traces.
               </p>
               <button
                 type="button"
                 onClick={() => setIngestOpen(true)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-[11px] font-mono uppercase tracking-[0.1em] font-semibold text-[#F4F1EA] bg-[#E54814] rounded-[4px] hover:bg-[#F0521E] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-[11px] font-mono uppercase tracking-[0.1em] font-semibold text-[#F4F1EA] bg-[#FF4D00] rounded-[4px] hover:bg-[#FF6320] cursor-pointer"
               >
-                <Upload className="w-3.5 h-3.5" /> Ingest Bundle
+                <Upload className="w-3.5 h-3.5" /> Load Hidden Incident Bundle
               </button>
-            </div>
-          ))}
-        {view === 'trace' &&
-          (result ? (
-            <TraceUsageView trace={result.trace} usage={result.usage} jsonl={result.jsonl} auditLog={result.auditLog} />
-          ) : (
-            <div className="arch-panel rounded-[6px] p-12 text-center space-y-3">
-              <div className="micro-label text-[#8A9099]">No Reasoning Trace Yet</div>
-              <p className="text-sm text-[#F4F1EA]/80">
-                Run a live investigation against an uploaded bundle to generate real token counts, reasoning trace JSONL, and audit records.
-              </p>
             </div>
           ))}
 
         {view === 'command' && !pkg && !loading && (
           <div className="arch-panel rounded-[6px] drafting-surface min-h-[560px] flex flex-col items-center justify-center px-6 py-16 text-center space-y-6">
-            <div className="space-y-3 max-w-xl">
+            <div className="space-y-3 max-w-2xl">
               <div className="micro-label text-[#8A9099]">
-                Read-Only Zero-Trust · Live Gemini Multi-Pass
+                Read-Only Zero-Trust · Live Gemini Multi-Stage Pipeline
               </div>
               <h1 className="font-display text-3xl sm:text-[40px] font-semibold tracking-[-0.035em] leading-[1.06] text-[#F4F1EA]">
                 {selectedIncident
-                  ? `Bundle "${selectedIncident}" ready for analysis`
-                  : 'Ingest telemetry to begin forensic triage'}
+                  ? `Bundle "${selectedIncident}" ready for live investigation`
+                  : 'Load any hidden incident bundle to begin'}
               </h1>
               <p className="text-sm text-[#8A9099] leading-relaxed">
                 {selectedIncident
-                  ? `${activeIncidentMeta?.fileCount ?? 0} uploaded artifact(s) waiting. Execute a live 2-pass Gemini investigation with secret masking, prompt-injection quarantine, causal DAG ranking, and adversarial critic falsification.`
-                  : 'Zero pre-baked samples, zero offline mocks. Upload real logs, metrics, pipeline DAGs, SQL/schema diffs, commits, tickets, or a .zip incident archive to run live causal diagnosis.'}
+                  ? `${activeIncidentMeta?.fileCount ?? 0} uploaded artifact(s) ready. Run live 5-stage Gemini reasoning with deterministic secret masking, prompt-injection quarantine, bitemporal causal graph ranking, adversarial critic falsification, and programmatic citation verification.`
+                  : 'Zero hardcoded fixtures, zero offline mock verdicts. Drop an unseen folder, multi-file bundle, or .zip archive — or generate a brand-new synthetic incident locally to prove dynamic generalization.'}
               </p>
             </div>
 
@@ -474,10 +561,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setIngestOpen(true)}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-[11px] font-mono uppercase tracking-[0.12em] font-semibold text-[#F4F1EA] bg-[#E54814] rounded-[4px] hover:bg-[#F0521E] cursor-pointer"
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-[11px] font-mono uppercase tracking-[0.12em] font-semibold text-[#F4F1EA] bg-[#FF4D00] rounded-[4px] hover:bg-[#FF6320] cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" />
-                Ingest Incident Bundle
+                Load Hidden Incident Bundle
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleQuickSyntheticTest()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-[11px] font-mono uppercase tracking-[0.12em] text-[#FFB020] border border-[#FFB020]/35 rounded-[4px] hover:border-[#FFB020]/65 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Generate &amp; Test Unseen Synthetic Incident
               </button>
               {selectedIncident && (
                 <button
@@ -493,29 +588,37 @@ export default function App() {
 
             <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 pt-4 font-mono text-[10px] tracking-[0.1em] uppercase text-[#5B616A]">
               <span>.log .jsonl .json .csv</span>
-              <span>.sql .diff .patch</span>
-              <span>.yaml .md .zip</span>
-              <span>Read-only gateway</span>
+              <span>.sql .yaml .diff .patch .md</span>
+              <span>.zip &amp; folder upload</span>
+              <span>100% live @google/genai</span>
             </div>
           </div>
         )}
 
         {view === 'command' && loading && !pkg && (
-          <div className="arch-panel rounded-[6px] drafting-surface min-h-[560px] flex flex-col items-center justify-center gap-4 text-center px-6">
+          <div className="arch-panel rounded-[6px] drafting-surface min-h-[560px] flex flex-col items-center justify-center gap-5 text-center px-6">
             <span className="w-7 h-7 rounded-full border border-white/20 border-t-[#14F195] animate-spin" />
-            <div className="space-y-1">
+            <div className="space-y-2">
               <div className="micro-label text-[#14F195]">
                 Stage 0{Math.max(1, activeStage)} · {STAGES[Math.max(0, activeStage - 1)]}
               </div>
-              <p className="text-xs text-[#8A9099]">
-                Sanitizing secrets, building causal graph, and running live 2-pass Gemini reasoning…
+              <div className="flex flex-wrap items-center justify-center gap-2 micro-label">
+                {STAGES.map((stage, idx) => (
+                  <span key={stage} className={activeStage > idx ? 'text-[#14F195]' : 'text-[#5B616A]'}>
+                    0{idx + 1} {stage}
+                    {idx < STAGES.length - 1 ? ' →' : ''}
+                  </span>
+                ))}
+              </div>
+              <p className="text-xs text-[#8A9099] pt-1">
+                Masking secrets, quarantining injections, building bitemporal causal graph, and running live Gemini reasoning…
               </p>
             </div>
           </div>
         )}
 
         {view === 'command' && pkg && result && (
-          <div className="grid grid-cols-1 xl:grid-cols-[1fr_400px] gap-5 items-start">
+          <div className="grid grid-cols-1 xl:grid-cols-[1fr_410px] gap-5 items-start">
             {/* LEFT / CENTER: Matte Architectural Topology Stage */}
             <div className="space-y-4 min-w-0">
               <div className="flex flex-wrap items-end justify-between gap-4">
@@ -523,7 +626,13 @@ export default function App() {
                   <div className="flex flex-wrap items-center gap-2.5 micro-label">
                     <span className="text-[#14F195]">{pkg.incident_id}</span>
                     <span className="text-white/20">/</span>
-                    <span className={pkg.classification.severity === 'P0' || pkg.classification.severity === 'P1' ? 'text-[#E54814]' : 'text-[#D99B26]'}>
+                    <span
+                      className={
+                        pkg.classification.severity === 'P0' || pkg.classification.severity === 'P1'
+                          ? 'text-[#FF4D00]'
+                          : 'text-[#FFB020]'
+                      }
+                    >
                       {pkg.classification.severity}
                     </span>
                     <span className="text-white/20">/</span>
@@ -536,42 +645,43 @@ export default function App() {
                   </h1>
                 </div>
 
+                {/* 5-stage kinetic stepper */}
                 <div className="flex items-center gap-2 micro-label overflow-x-auto pb-1" aria-label="Investigation stages">
                   {STAGES.map((stage, idx) => (
                     <div key={stage} className="flex items-center gap-2 whitespace-nowrap">
                       <span className={activeStage > idx ? 'text-[#14F195]' : 'text-[#5B616A]'}>
                         0{idx + 1} {stage}
                       </span>
-                      {idx < STAGES.length - 1 && <span className="text-white/15">/</span>}
+                      {idx < STAGES.length - 1 && <span className="text-white/15">→</span>}
                     </div>
                   ))}
                 </div>
               </div>
 
               {pkg.security_audit.prompt_injections_quarantined > 0 && (
-                <div className="rounded-[5px] border border-[#E54814]/40 bg-[#E54814]/[0.08] px-4 py-3 flex items-start gap-3 text-xs">
-                  <ShieldAlert className="w-4 h-4 text-[#E54814] shrink-0 mt-0.5" />
+                <div className="rounded-[5px] border border-[#FF4D00]/40 bg-[#FF4D00]/[0.08] px-4 py-3 flex items-start gap-3 text-xs">
+                  <ShieldAlert className="w-4 h-4 text-[#FF4D00] shrink-0 mt-0.5" />
                   <div>
-                    <div className="font-mono text-[10.5px] uppercase tracking-[0.1em] font-semibold text-[#F08A66]">
+                    <div className="font-mono text-[10.5px] uppercase tracking-[0.1em] font-semibold text-[#FF7A45]">
                       Prompt-Injection Quarantine Active ({pkg.security_audit.flagged_evidence_ids.join(', ')})
                     </div>
                     <p className="text-[#F4F1EA]/80 mt-0.5 leading-relaxed">
-                      Directive-like text inside uploaded artifacts was neutralized inside &lt;&lt;&lt;UNTRUSTED_DATA&gt;&gt;&gt; wrappers and excluded from reasoning control flow.
+                      Directive-like payloads inside uploaded artifacts were neutralized inside &lt;&lt;&lt;UNTRUSTED_DATA&gt;&gt;&gt; wrappers and blocked from execution.
                     </p>
                   </div>
                 </div>
               )}
 
               {pkg.diagnosis.status === 'INSUFFICIENT_EVIDENCE' && (
-                <div className="rounded-[5px] border border-[#D99B26]/40 bg-[#D99B26]/[0.08] px-4 py-3 flex items-start gap-3 text-xs">
-                  <AlertTriangle className="w-4 h-4 text-[#D99B26] shrink-0 mt-0.5" />
+                <div className="rounded-[5px] border border-[#FFB020]/40 bg-[#FFB020]/[0.08] px-4 py-3 flex items-start gap-3 text-xs">
+                  <AlertTriangle className="w-4 h-4 text-[#FFB020] shrink-0 mt-0.5" />
                   <div>
-                    <div className="font-mono text-[10.5px] uppercase tracking-[0.1em] font-semibold text-[#D99B26]">
-                      Epistemic Honesty Gate: INSUFFICIENT_EVIDENCE
+                    <div className="font-mono text-[10.5px] uppercase tracking-[0.1em] font-semibold text-[#FFB020]">
+                      Epistemic Honesty Guardrail: INSUFFICIENT_EVIDENCE
                     </div>
                     <p className="text-[#F4F1EA]/80 mt-0.5 leading-relaxed">
-                      Required telemetry is absent from this bundle. Confidence is capped at{' '}
-                      <span className="font-mono text-[#D99B26]">{pkg.diagnosis.confidence.toFixed(2)}</span> until the listed artifacts are provided.
+                      Required telemetry is missing or citations could not be fully verified. Confidence is capped at{' '}
+                      <span className="font-mono text-[#FFB020]">{pkg.diagnosis.confidence.toFixed(2)}</span> until the listed artifacts are supplied.
                     </p>
                   </div>
                 </div>
@@ -597,7 +707,7 @@ export default function App() {
 
                 <div className="arch-panel rounded-[6px] p-4 flex flex-col justify-between gap-3">
                   <div className="flex items-center justify-between">
-                    <span className="micro-label text-[#8A9099]">Observe & Detect</span>
+                    <span className="micro-label text-[#8A9099]">Observe &amp; Detect</span>
                     <span className="micro-label text-[#14F195]">
                       {pkg.classification.is_genuine_incident ? 'Genuine Fault' : 'False Alarm'}
                     </span>
@@ -620,7 +730,7 @@ export default function App() {
                       <div
                         className={`font-display text-2xl font-semibold tabular-nums mt-1 ${
                           pkg.security_audit.prompt_injections_quarantined > 0
-                            ? 'text-[#E54814]'
+                            ? 'text-[#FF4D00]'
                             : 'text-[#F4F1EA]'
                         }`}
                       >
@@ -639,20 +749,59 @@ export default function App() {
 
               <DiffViewer artifacts={result.artifacts} />
 
-              {/* Advisory Remediation Plan */}
+              {/* Full Level 2 Advisory Remediation Deck */}
               <div className="arch-panel rounded-[6px] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="micro-label text-[#8A9099]">Read-Only Advisory</div>
+                    <div className="micro-label text-[#8A9099]">Stage 5 · Advisory Only (Zero Mutations)</div>
                     <h2 className="font-display text-base font-semibold text-[#F4F1EA] mt-0.5">
-                      Remediation & Rollback Plan
+                      Level 2 Remediation, Risk &amp; Rollback Plan
                     </h2>
                   </div>
-                  <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#D99B26] border border-[#D99B26]/35 px-2 py-0.5 rounded-[3px]">
+                  <span
+                    className={`font-mono text-[10px] uppercase tracking-[0.12em] px-2 py-0.5 rounded-[3px] border ${
+                      pkg.remediation.risk_level === 'HIGH'
+                        ? 'text-[#FF2A55] border-[#FF2A55]/40'
+                        : pkg.remediation.risk_level === 'MEDIUM'
+                          ? 'text-[#FFB020] border-[#FFB020]/40'
+                          : 'text-[#14F195] border-[#14F195]/40'
+                    }`}
+                  >
                     Risk: {pkg.remediation.risk_level}
                   </span>
                 </div>
-                <p className="text-xs text-[#8A9099]">{pkg.remediation.blast_radius}</p>
+
+                <div className="arch-surface rounded-[4px] p-3.5 space-y-1.5 text-xs">
+                  <div className="micro-label text-[#14F195]">Proposed Action</div>
+                  <p className="text-[#F4F1EA] leading-relaxed">{pkg.remediation.proposed_action}</p>
+                  <div className="text-[#8A9099] pt-1">
+                    <span className="font-mono text-[#F4F1EA]/80 mr-1.5">Blast Radius:</span>
+                    {pkg.remediation.blast_radius}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                  <div className="arch-surface rounded-[4px] p-3.5 space-y-1.5">
+                    <div className="micro-label text-[#FFB020]">Risks &amp; Failure Modes</div>
+                    <ul className="space-y-1 text-[#F4F1EA]/85">
+                      {pkg.remediation.risks.map((r, i) => (
+                        <li key={i}>• {r}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div className="arch-surface rounded-[4px] p-3.5 space-y-1.5">
+                    <div className="micro-label text-[#14F195]">Pre-Checks &amp; Validation</div>
+                    <ul className="space-y-1 text-[#F4F1EA]/85">
+                      {pkg.remediation.pre_checks.slice(0, 2).map((p, i) => (
+                        <li key={`pre-${i}`}>✓ {p}</li>
+                      ))}
+                      {pkg.remediation.validation_approach.map((v, i) => (
+                        <li key={`val-${i}`} className="text-[#14F195]/90">→ {v}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+
                 <ol className="space-y-2">
                   {pkg.remediation.steps.map((step) => (
                     <li
@@ -672,15 +821,23 @@ export default function App() {
                     </li>
                   ))}
                 </ol>
-                <div className="pt-3 border-t border-white/[0.07] text-xs text-[#8A9099]">
-                  <span className="micro-label text-[#F4F1EA] mr-2">Rollback</span>
-                  {pkg.remediation.rollback_plan}
+
+                <div className="pt-3 border-t border-white/[0.07] space-y-1.5 text-xs text-[#8A9099]">
+                  <div>
+                    <span className="micro-label text-[#F4F1EA] mr-2">Rollback Plan</span>
+                    {pkg.remediation.rollback_plan}
+                  </div>
+                  {pkg.remediation.rollback_considerations.length > 0 && (
+                    <div className="font-mono text-[10.5px] text-[#8A9099]">
+                      Triggers: {pkg.remediation.rollback_considerations.join(' · ')}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
 
-            {/* RIGHT: Tall Frosted Obsidian Glass Inspector */}
-            <aside className="arch-panel rounded-[6px] xl:sticky xl:top-[68px] xl:max-h-[calc(100vh-5.5rem)] flex flex-col overflow-hidden">
+            {/* RIGHT: Tall Frosted Obsidian Glass Cockpit Inspector */}
+            <aside className="arch-panel rounded-[6px] xl:sticky xl:top-[96px] xl:max-h-[calc(100vh-7rem)] flex flex-col overflow-hidden">
               <div className="flex-1 overflow-y-auto p-4 space-y-5">
                 <ConfidenceArcGauge
                   confidence={pkg.diagnosis.confidence}
@@ -688,7 +845,14 @@ export default function App() {
                 />
 
                 <div className="space-y-2 pb-4 border-b border-white/[0.08]">
-                  <div className="micro-label text-[#8A9099]">Root Cause Verdict</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="micro-label text-[#8A9099]">Root Cause Verdict</span>
+                    {pkg.diagnosis.citation_verification && (
+                      <span className="font-mono text-[9.5px] text-[#14F195]">
+                        {pkg.diagnosis.citation_verification.verified_count}/{pkg.diagnosis.citation_verification.total_submitted} cited verified
+                      </span>
+                    )}
+                  </div>
                   <p className="text-[13px] text-[#F4F1EA]/92 leading-relaxed">
                     {pkg.diagnosis.root_cause}
                   </p>
@@ -696,8 +860,8 @@ export default function App() {
                     {pkg.diagnosis.confidence_calibration_notes}
                   </p>
                   {pkg.diagnosis.decoy_symptoms_eliminated.length > 0 && (
-                    <div className="font-mono text-[10.5px] text-[#D99B26] pt-1">
-                      Decoys eliminated: {pkg.diagnosis.decoy_symptoms_eliminated.join(', ')}
+                    <div className="font-mono text-[10.5px] text-[#FFB020] pt-1">
+                      Decoys severed: {pkg.diagnosis.decoy_symptoms_eliminated.join(', ')}
                     </div>
                   )}
                 </div>
@@ -723,8 +887,8 @@ export default function App() {
                                 survived
                                   ? 'text-[#14F195]'
                                   : falsified
-                                    ? 'text-[#8A9099]'
-                                    : 'text-[#D99B26]'
+                                    ? 'text-[#FF2A55]'
+                                    : 'text-[#FFB020]'
                               }`}
                             >
                               {hyp.critic_verdict} · {hyp.revised_confidence.toFixed(2)}
@@ -749,14 +913,14 @@ export default function App() {
                 {/* Missing Evidence Ledger */}
                 {pkg.diagnosis.missing_evidence.length > 0 && (
                   <div className="space-y-2 pt-3 border-t border-white/[0.08]">
-                    <div className="micro-label text-[#D99B26]">Missing Evidence Ledger</div>
+                    <div className="micro-label text-[#FFB020]">Missing Evidence Ledger</div>
                     <div className="space-y-2">
                       {pkg.diagnosis.missing_evidence.map((item, idx) => (
                         <div
                           key={`${item.artifact_name}-${idx}`}
-                          className="rounded-[4px] border border-[#D99B26]/30 bg-[#D99B26]/[0.05] p-3 text-[11px] space-y-1"
+                          className="rounded-[4px] border border-[#FFB020]/30 bg-[#FFB020]/[0.05] p-3 text-[11px] space-y-1"
                         >
-                          <div className="font-mono font-semibold text-[#D99B26]">
+                          <div className="font-mono font-semibold text-[#FFB020]">
                             {item.artifact_name}
                           </div>
                           <div className="text-[#F4F1EA]/80">{item.reason_needed}</div>
@@ -769,16 +933,16 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Evidence Citations */}
+                {/* Grounded Evidence Citations */}
                 <div className="space-y-2 pt-3 border-t border-white/[0.08]">
                   <div className="flex items-center justify-between">
                     <span className="micro-label text-[#8A9099]">Evidence Citations</span>
                     <button
                       type="button"
-                      onClick={() => setView('security')}
+                      onClick={() => setView('evidence')}
                       className="micro-label text-[#14F195] hover:underline cursor-pointer"
                     >
-                      Audit →
+                      Masking Audit →
                     </button>
                   </div>
                   <div className="space-y-1.5">
@@ -795,14 +959,15 @@ export default function App() {
                         >
                           <summary className="px-3 py-2 cursor-pointer list-none flex items-center justify-between gap-2 text-xs">
                             <span className="font-mono truncate text-[#F4F1EA]">
-                              <span className="text-[#14F195] mr-2">{ev.evidence_id}</span>
+                              <span className="text-[#14F195] mr-1.5">{ev.evidence_id}</span>
                               {ev.source_path}
+                              {ev.line_number ? <span className="text-[#8A9099] ml-1">:L{ev.line_number}</span> : null}
                             </span>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.preventDefault();
-                                void handleCopyEvidenceRef(ev.evidence_id, ev.source_path, ev.sha256_hash);
+                                void handleCopyEvidenceRef(ev.evidence_id, ev.source_path, ev.sha256_hash, ev.line_number);
                               }}
                               aria-label={`Copy citation ${ev.evidence_id}`}
                               className="text-[#8A9099] hover:text-[#14F195] p-0.5 shrink-0 cursor-pointer"
@@ -816,6 +981,9 @@ export default function App() {
                           </summary>
                           <div className="px-3 pb-2.5 space-y-1.5 border-t border-white/[0.06]">
                             <p className="text-[11px] text-[#8A9099] pt-2">{ev.claim}</p>
+                            {ev.repair_note && (
+                              <div className="font-mono text-[9.5px] text-[#FFB020]">{ev.repair_note}</div>
+                            )}
                             <div className="font-mono text-[9.5px] text-[#5B616A] truncate">
                               SHA-256: {ev.sha256_hash}
                             </div>
@@ -830,7 +998,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Industrial Flat Tactile Approval Gate & Export Strip */}
+              {/* Industrial Flat Tactile Approval Gate & Export Dock */}
               <div className="p-4 border-t border-white/[0.09] bg-[#0B0D0F]/95 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
@@ -849,9 +1017,9 @@ export default function App() {
                       pkg.human_gate.status === 'APPROVE'
                         ? 'text-[#14F195] border-[#14F195]/45 bg-[#14F195]/10'
                         : pkg.human_gate.status === 'REJECT'
-                          ? 'text-[#E54814] border-[#E54814]/45 bg-[#E54814]/10'
+                          ? 'text-[#FF2A55] border-[#FF2A55]/45 bg-[#FF2A55]/10'
                           : pkg.human_gate.status === 'SEND_BACK'
-                            ? 'text-[#D99B26] border-[#D99B26]/45 bg-[#D99B26]/10'
+                            ? 'text-[#FFB020] border-[#FFB020]/45 bg-[#FFB020]/10'
                             : 'text-[#8A9099] border-white/[0.14]'
                     }`}
                   >
@@ -872,7 +1040,7 @@ export default function App() {
                   onChange={(e) => setFeedback(e.target.value)}
                   rows={2}
                   aria-label="Decision rationale or re-investigation feedback"
-                  placeholder="Rationale (on Send Back, triggers live Gemini re-investigation)"
+                  placeholder="Rationale (Send Back re-runs live Gemini with this feedback)"
                   className="w-full rounded-[4px] border border-white/[0.1] bg-[#101214] px-3 py-1.5 text-[11px] text-[#F4F1EA] placeholder:text-[#5B616A] focus:outline-none focus:border-white/30"
                 />
 
@@ -881,7 +1049,7 @@ export default function App() {
                     type="button"
                     disabled={submittingGate || loading}
                     onClick={() => void handleGateDecision('APPROVE')}
-                    className="w-full py-2 rounded-[4px] text-[11px] font-mono uppercase tracking-[0.14em] font-semibold text-[#F4F1EA] bg-[#E54814] hover:bg-[#F0521E] disabled:opacity-45 transition-colors cursor-pointer"
+                    className="w-full py-2 rounded-[4px] text-[11px] font-mono uppercase tracking-[0.14em] font-semibold text-[#F4F1EA] bg-[#FF4D00] hover:bg-[#FF6320] disabled:opacity-45 transition-colors cursor-pointer"
                   >
                     Approve
                   </button>
@@ -898,7 +1066,7 @@ export default function App() {
                       type="button"
                       disabled={submittingGate || loading}
                       onClick={() => void handleGateDecision('SEND_BACK')}
-                      className="py-1.5 rounded-[4px] text-[10.5px] font-mono uppercase tracking-[0.1em] text-[#D99B26] border border-[#D99B26]/35 hover:border-[#D99B26]/60 disabled:opacity-45 inline-flex items-center justify-center gap-1 cursor-pointer"
+                      className="py-1.5 rounded-[4px] text-[10.5px] font-mono uppercase tracking-[0.1em] text-[#FFB020] border border-[#FFB020]/35 hover:border-[#FFB020]/60 disabled:opacity-45 inline-flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3" />
                       Send Back
@@ -906,17 +1074,17 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-4 gap-1.5 pt-2 border-t border-white/[0.07]">
-                  {(['json', 'md', 'trace', 'usage'] as ExportKey[]).map((key) => {
+                <div className="grid grid-cols-5 gap-1 pt-2 border-t border-white/[0.07]">
+                  {(['json', 'md', 'trace', 'usage', 'config'] as ExportKey[]).map((key) => {
                     const done = downloadedKey === key;
                     return (
                       <button
                         key={key}
                         type="button"
                         onClick={() => handleExport(key)}
-                        className="py-1.5 rounded-[4px] border border-white/[0.09] hover:border-white/25 inline-flex items-center justify-center gap-1 font-mono text-[9.5px] uppercase text-[#8A9099] hover:text-[#F4F1EA] transition-colors cursor-pointer"
+                        className="py-1.5 rounded-[4px] border border-white/[0.09] hover:border-white/25 inline-flex items-center justify-center gap-1 font-mono text-[9px] uppercase text-[#8A9099] hover:text-[#F4F1EA] transition-colors cursor-pointer"
                       >
-                        {done ? <Check className="w-3 h-3 text-[#14F195]" /> : <Download className="w-3 h-3" />}
+                        {done ? <Check className="w-2.5 h-2.5 text-[#14F195]" /> : <Download className="w-2.5 h-2.5" />}
                         {key}
                       </button>
                     );
@@ -941,6 +1109,19 @@ export default function App() {
         open={ingestOpen}
         onClose={() => setIngestOpen(false)}
         onCreated={(id) => void handleBundleIngested(id)}
+      />
+
+      <ConfigModal
+        open={configOpen}
+        onClose={() => setConfigOpen(false)}
+        modelName={modelName}
+        onChangeModel={setModelName}
+        temperature={temperature}
+        onChangeTemperature={setTemperature}
+        seed={seed}
+        onChangeSeed={setSeed}
+        geminiConfigured={geminiConfigured}
+        onKeyUpdated={refreshStatus}
       />
     </div>
   );

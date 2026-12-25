@@ -8,7 +8,7 @@ export type DiagnosisStatus =
 
 export type HumanDecision = 'PENDING' | 'APPROVE' | 'REJECT' | 'SEND_BACK';
 
-export type AnalysisMode = 'GEMINI_STRUCTURED' | 'DETERMINISTIC_OFFLINE';
+export type AnalysisMode = 'GEMINI_LIVE_STRUCTURED';
 
 export interface DiffChange {
   file_path: string;
@@ -24,8 +24,11 @@ export interface EvidenceArtifact {
   event_time: string | null;
   alert_time: string | null;
   sha256_hash: string;
-  raw_excerpt: string;
+  line_count: number;
+  extracted_timestamps: string[];
   masked_excerpt: string;
+  numbered_masked_lines: string;
+  redacted_structure_view: string;
   redaction_counts: Record<string, number>;
   error_count: number;
   risk_signals: string[];
@@ -94,9 +97,12 @@ export interface CausalChainStep {
 export interface SupportingEvidenceCitation {
   evidence_id: string;
   source_path: string;
+  line_number: number | null;
   claim: string;
   masked_excerpt: string;
   sha256_hash: string;
+  verified: boolean;
+  repair_note?: string;
 }
 
 export interface MissingEvidenceItem {
@@ -117,12 +123,15 @@ export interface RemediationStep {
 
 export interface RemediationPlan {
   summary: string;
+  proposed_action: string;
   risk_level: 'LOW' | 'MEDIUM' | 'HIGH';
+  risks: string[];
   blast_radius: string;
   pre_checks: string[];
   steps: RemediationStep[];
   validation_approach: string[];
   rollback_plan: string;
+  rollback_considerations: string[];
   read_only_guarantee: string;
 }
 
@@ -153,6 +162,15 @@ export interface AuditLogEntry {
   timestamp: string;
 }
 
+export interface CitationVerificationReport {
+  total_submitted: number;
+  verified_count: number;
+  repaired_count: number;
+  unverified_removed: number;
+  downgraded_insufficient: boolean;
+  notes: string[];
+}
+
 export interface DiagnosisResult {
   status: DiagnosisStatus;
   root_cause: string;
@@ -162,6 +180,7 @@ export interface DiagnosisResult {
   supporting_evidence: SupportingEvidenceCitation[];
   decoy_symptoms_eliminated: string[];
   missing_evidence: MissingEvidenceItem[];
+  citation_verification?: CitationVerificationReport;
 }
 
 export interface ApprovalPackage {
@@ -199,6 +218,7 @@ export interface UsageDeclaration {
   model_version: string;
   analysis_mode: AnalysisMode;
   temperature: number;
+  top_p: number;
   seed: number;
   prompt_version: string;
   prompt_hashes: Record<string, string>;
@@ -220,6 +240,7 @@ export interface InvestigationResponse {
   auditLog: AuditLogEntry[];
   markdown: string;
   jsonl: string;
+  modelConfigMarkdown: string;
 }
 
 export interface IncidentSummary {
@@ -244,4 +265,12 @@ export interface SanitizationResult {
   totalRedactions: number;
   injectionDetected: boolean;
   injectionPatterns: string[];
+}
+
+export interface ReadOnlyCodeAudit {
+  passed: boolean;
+  scannedFiles: number;
+  forbiddenTargetMutations: string[];
+  gatewayGuarantee: string;
+  checkedAt: string;
 }

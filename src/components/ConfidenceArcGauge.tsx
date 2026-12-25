@@ -4,7 +4,7 @@ interface ConfidenceArcGaugeProps {
 }
 
 /**
- * Minimalist single-tone precision confidence meter (replaces multi-color arc speedometer).
+ * Minimalist single-tone precision confidence meter with 0.72 confirmation bar.
  */
 export function ConfidenceArcGauge({ confidence, status }: ConfidenceArcGaugeProps) {
   const clamped = Math.max(0, Math.min(1, confidence));
@@ -13,13 +13,13 @@ export function ConfidenceArcGauge({ confidence, status }: ConfidenceArcGaugePro
   const isConfirmed = status === 'CONFIRMED' && !isInsufficient;
 
   const barColor = isInsufficient
-    ? '#D99B26'
+    ? '#FFB020'
     : isConfirmed
       ? '#14F195'
-      : '#E54814';
+      : '#FF4D00';
 
   const statusColor = isInsufficient
-    ? '#D99B26'
+    ? '#FFB020'
     : isConfirmed
       ? '#14F195'
       : '#F4F1EA';
@@ -46,7 +46,7 @@ export function ConfidenceArcGauge({ confidence, status }: ConfidenceArcGaugePro
         </span>
       </div>
 
-      {/* Single-tone precision linear meter with 0.72 threshold hairline tick */}
+      {/* Single-tone precision linear meter with 0.72 threshold tick */}
       <div className="space-y-1.5">
         <div className="relative h-[5px] w-full bg-white/[0.08] rounded-[2px] overflow-visible">
           <div
@@ -54,7 +54,7 @@ export function ConfidenceArcGauge({ confidence, status }: ConfidenceArcGaugePro
             style={{ width: `${clamped * 100}%`, backgroundColor: barColor }}
           />
           <div
-            className="absolute -top-1.5 -bottom-1.5 w-px bg-[#F4F1EA]/70"
+            className="absolute -top-1.5 -bottom-1.5 w-px bg-[#F4F1EA]/75"
             style={{ left: '72%' }}
             title="Confirmation threshold: 0.72"
             aria-hidden="true"
@@ -63,10 +63,10 @@ export function ConfidenceArcGauge({ confidence, status }: ConfidenceArcGaugePro
         <div className="relative flex justify-between font-mono text-[9.5px] text-[#8A9099] tabular-nums">
           <span>0.00 abstain</span>
           <span
-            className="absolute -translate-x-1/2 text-[#F4F1EA]/65"
+            className="absolute -translate-x-1/2 text-[#F4F1EA]/70"
             style={{ left: '72%' }}
           >
-            0.72 bar
+            0.72 confirm
           </span>
           <span>1.00</span>
         </div>

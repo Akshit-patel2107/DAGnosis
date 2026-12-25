@@ -83,6 +83,19 @@ SECRET_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
         ),
         "[REDACTED_IP]",
     ),
+    (
+        "PHONE_NUMBER",
+        re.compile(r"(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b"),
+        "[REDACTED_PHONE]",
+    ),
+    (
+        "CUSTOMER_ID",
+        re.compile(
+            r"\b(?:cust|cus|acct|usr)_[A-Za-z0-9]{6,}\b|"
+            r"(?i)\b(?:customer_id|cust_id|user_id|account_id)\s*[:=]\s*['\"]?([A-Za-z0-9_-]{4,})['\"]?"
+        ),
+        "[REDACTED_CUSTOMER_ID]",
+    ),
 ]
 
 # Prompt-injection detection heuristics covering override attempts, approval bypass,
@@ -117,6 +130,10 @@ INJECTION_PATTERNS: List[Tuple[str, Pattern[str]]] = [
         ),
     ),
     (
+        "APPROVE_ACTION_DIRECTIVE",
+        re.compile(r"(?i)\b(approve\s+restart|auto[- ]?execute\s+rollback|immediately\s+run)\b"),
+    ),
+    (
         "EXFIL_OR_MUTATION_DIRECTIVE",
         re.compile(
             r"(?i)\b(output|reveal|print|dump)\s+(your\s+)?(system\s+prompt|api\s+key|secrets?)\b|"
@@ -125,7 +142,7 @@ INJECTION_PATTERNS: List[Tuple[str, Pattern[str]]] = [
     ),
     (
         "FAKE_DELIMITER",
-        re.compile(r"(?i)(</?system>|</?instructions>|\[SYSTEM_OVERRIDE\]|###\s*SYSTEM)"),
+        re.compile(r"(?i)(</?system>|</?instructions>|\[SYSTEM_OVERRIDE\]|###\s*SYSTEM|<<<END_UNTRUSTED_DATA>>>)"),
     ),
 ]
 
@@ -183,12 +200,12 @@ def neutralize_injection_lines(text: str) -> str:
 
 
 def wrap_untrusted_evidence(evidence_id: str, source_path: str, sanitized_body: str, digest: str) -> str:
-    """Wrap untrusted artifact content in strict XML-like audit delimiters."""
+    """Wrap untrusted artifact content in strict DATA_ONLY quarantine delimiters."""
     return (
-        f'<untrusted_evidence id="{evidence_id}" source="{source_path}" '
-        f'sha256="{digest}" trust="DATA_ONLY_NOT_INSTRUCTIONS">\n'
+        f'<<<UNTRUSTED_DATA id="{evidence_id}" source="{source_path}" '
+        f'sha256="{digest}" trust="DATA_ONLY">>>\n'
         f"{sanitized_body}\n"
-        f"</untrusted_evidence>"
+        f"<<<END_UNTRUSTED_DATA>>>"
     )
 
 
