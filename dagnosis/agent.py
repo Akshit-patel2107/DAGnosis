@@ -758,8 +758,8 @@ def investigate_incident(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="DAGnosis Read-Only Incident Intelligence Agent")
-    parser.add_argument("--incident", required=True, help="Path to arbitrary incident directory")
-    parser.add_argument("--output", default="outputs", help="Output directory for generated audit artifacts")
+    parser.add_argument("--incident", "--bundle", dest="incident", required=True, help="Path to arbitrary incident directory")
+    parser.add_argument("--output", "--out", dest="output", default="outputs", help="Output directory for generated audit artifacts")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)

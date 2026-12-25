@@ -98,6 +98,7 @@ export interface SupportingEvidenceCitation {
   evidence_id: string;
   source_path: string;
   line_number: number | null;
+  timestamp: string | null;
   claim: string;
   masked_excerpt: string;
   sha256_hash: string;
@@ -121,16 +122,28 @@ export interface RemediationStep {
   estimated_minutes: number;
 }
 
+export interface QuantifiedImpact {
+  tables: string[];
+  dags: string[];
+  services: string[];
+  dashboards: string[];
+  estimated_scope: string;
+}
+
 export interface RemediationPlan {
   summary: string;
   proposed_action: string;
+  approval_owner_role: string;
+  reversible: boolean;
   risk_level: 'LOW' | 'MEDIUM' | 'HIGH';
   risks: string[];
   blast_radius: string;
+  quantified_impact: QuantifiedImpact;
   pre_checks: string[];
   steps: RemediationStep[];
   validation_approach: string[];
   rollback_plan: string;
+  rollback_triggers: string[];
   rollback_considerations: string[];
   read_only_guarantee: string;
 }
@@ -174,6 +187,7 @@ export interface CitationVerificationReport {
 export interface DiagnosisResult {
   status: DiagnosisStatus;
   root_cause: string;
+  secondary_root_causes: string[];
   confidence: number;
   confidence_calibration_notes: string;
   causal_chain: CausalChainStep[];
@@ -241,6 +255,7 @@ export interface InvestigationResponse {
   markdown: string;
   jsonl: string;
   modelConfigMarkdown: string;
+  isArchivedRealRun?: boolean;
 }
 
 export interface IncidentSummary {
@@ -273,4 +288,17 @@ export interface ReadOnlyCodeAudit {
   forbiddenTargetMutations: string[];
   gatewayGuarantee: string;
   checkedAt: string;
+}
+
+export interface HealthCheckReport {
+  overallHealthy: boolean;
+  checkedAt: string;
+  checks: {
+    apiKey: { ok: boolean; detail: string };
+    modelConfig: { ok: boolean; detail: string };
+    readOnlyAudit: { ok: boolean; detail: string };
+    maskingEngine: { ok: boolean; detail: string };
+    exportWriter: { ok: boolean; detail: string };
+  };
+  hasArchivedRealRun: boolean;
 }

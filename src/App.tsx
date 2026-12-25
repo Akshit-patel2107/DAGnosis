@@ -66,6 +66,7 @@ export default function App() {
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
   const [selectedIncident, setSelectedIncident] = useState<string>('');
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+  const [hasArchivedRealRun, setHasArchivedRealRun] = useState<boolean>(false);
   const [modelName, setModelName] = useState<string>(SUPPORTED_GEMINI_MODELS[0]);
   const [temperature, setTemperature] = useState<number>(0.1);
   const [seed, setSeed] = useState<number>(42);
@@ -95,6 +96,7 @@ export default function App() {
     const statusRes = await fetch('/api/status');
     const statusData = await statusRes.json();
     setGeminiConfigured(Boolean(statusData.geminiConfigured));
+    setHasArchivedRealRun(Boolean(statusData.hasArchivedRealRun));
     if (typeof statusData.modelName === 'string' && SUPPORTED_GEMINI_MODELS.includes(statusData.modelName)) {
       setModelName(statusData.modelName);
     }
@@ -168,6 +170,7 @@ export default function App() {
         const statusData = await statusRes.json();
         if (!active) return;
         setGeminiConfigured(Boolean(statusData.geminiConfigured));
+        setHasArchivedRealRun(Boolean(statusData.hasArchivedRealRun));
         if (typeof statusData.modelName === 'string' && SUPPORTED_GEMINI_MODELS.includes(statusData.modelName)) {
           setModelName(statusData.modelName);
         }
@@ -254,6 +257,23 @@ export default function App() {
       await runInvestigation(data.incidentId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Synthetic test failed.');
+    }
+  }
+
+  async function handleLoadArchivedRealRun() {
+    setError(null);
+    try {
+      const res = await fetch('/api/runs/latest');
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? 'No archived real run found.');
+      const typed = data as InvestigationResponse;
+      setResult(typed);
+      setSelectedIncident(typed.package.incident_id);
+      setActiveStage(5);
+      setView('command');
+      showToast(`Loaded archived real run (${typed.package.incident_id}) — NOT live inference`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load archived real run.');
     }
   }
 
@@ -487,6 +507,24 @@ export default function App() {
           <div className="border border-[#FF4D00]/45 bg-[#FF4D00]/10 text-[#FFD0C0] rounded-[5px] px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-4">
             <span>{error}</span>
             <div className="flex items-center gap-3 shrink-0">
+              {selectedIncident && (
+                <button
+                  type="button"
+                  onClick={() => void runInvestigation(selectedIncident)}
+                  className="font-mono underline text-[#FFB020] cursor-pointer"
+                >
+                  Retry Live Investigation
+                </button>
+              )}
+              {hasArchivedRealRun && (
+                <button
+                  type="button"
+                  onClick={() => void handleLoadArchivedRealRun()}
+                  className="font-mono underline text-[#14F195] cursor-pointer"
+                >
+                  Load Last Real Run Backup
+                </button>
+              )}
               {!geminiConfigured && (
                 <button
                   type="button"
@@ -582,6 +620,15 @@ export default function App() {
                 >
                   <Play className="w-3.5 h-3.5 text-[#14F195]" />
                   Run Investigation
+                </button>
+              )}
+              {hasArchivedRealRun && (
+                <button
+                  type="button"
+                  onClick={() => void handleLoadArchivedRealRun()}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 text-[11px] font-mono uppercase tracking-[0.1em] text-[#8A9099] border border-white/[0.12] rounded-[4px] hover:text-[#F4F1EA] hover:border-white/30 cursor-pointer"
+                >
+                  Load Archived Real Run
                 </button>
               )}
             </div>
@@ -771,13 +818,38 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className="arch-surface rounded-[4px] p-3.5 space-y-1.5 text-xs">
-                  <div className="micro-label text-[#14F195]">Proposed Action</div>
+                <div className="arch-surface rounded-[4px] p-3.5 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="micro-label text-[#14F195]">Proposed Action</span>
+                    <span className="font-mono text-[10px] text-[#8A9099]">
+                      Owner: {pkg.remediation.approval_owner_role} · {pkg.remediation.reversible ? 'Reversible' : 'Manual Revert'}
+                    </span>
+                  </div>
                   <p className="text-[#F4F1EA] leading-relaxed">{pkg.remediation.proposed_action}</p>
-                  <div className="text-[#8A9099] pt-1">
+                  <div className="text-[#8A9099]">
                     <span className="font-mono text-[#F4F1EA]/80 mr-1.5">Blast Radius:</span>
                     {pkg.remediation.blast_radius}
                   </div>
+                  {pkg.remediation.quantified_impact && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-white/[0.06] font-mono text-[10px]">
+                      <div>
+                        <span className="text-[#8A9099]">Tables:</span>{' '}
+                        <span className="text-[#F4F1EA]">{pkg.remediation.quantified_impact.tables.join(', ') || '—'}</span>
+                      </div>
+                      <div>
+                        <span className="text-[#8A9099]">DAGs:</span>{' '}
+                        <span className="text-[#F4F1EA]">{pkg.remediation.quantified_impact.dags.join(', ') || '—'}</span>
+                      </div>
+                      <div>
+                        <span className="text-[#8A9099]">Services:</span>{' '}
+                        <span className="text-[#F4F1EA]">{pkg.remediation.quantified_impact.services.join(', ') || '—'}</span>
+                      </div>
+                      <div>
+                        <span className="text-[#8A9099]">Dashboards:</span>{' '}
+                        <span className="text-[#F4F1EA]">{pkg.remediation.quantified_impact.dashboards.join(', ') || '—'}</span>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
@@ -827,9 +899,14 @@ export default function App() {
                     <span className="micro-label text-[#F4F1EA] mr-2">Rollback Plan</span>
                     {pkg.remediation.rollback_plan}
                   </div>
+                  {(pkg.remediation.rollback_triggers?.length ?? 0) > 0 && (
+                    <div className="font-mono text-[10.5px] text-[#FFB020]">
+                      Trigger Thresholds: {pkg.remediation.rollback_triggers.join(' · ')}
+                    </div>
+                  )}
                   {pkg.remediation.rollback_considerations.length > 0 && (
                     <div className="font-mono text-[10.5px] text-[#8A9099]">
-                      Triggers: {pkg.remediation.rollback_considerations.join(' · ')}
+                      Steps/Notes: {pkg.remediation.rollback_considerations.join(' · ')}
                     </div>
                   )}
                 </div>
@@ -856,6 +933,16 @@ export default function App() {
                   <p className="text-[13px] text-[#F4F1EA]/92 leading-relaxed">
                     {pkg.diagnosis.root_cause}
                   </p>
+                  {(pkg.diagnosis.secondary_root_causes?.length ?? 0) > 0 && (
+                    <div className="space-y-1 pt-1">
+                      <div className="micro-label text-[#FFB020]">Hybrid / Contributing Causes</div>
+                      {pkg.diagnosis.secondary_root_causes.map((src, idx) => (
+                        <div key={idx} className="text-[11.5px] text-[#F4F1EA]/80">
+                          • {src}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <p className="text-[11px] text-[#8A9099] leading-relaxed">
                     {pkg.diagnosis.confidence_calibration_notes}
                   </p>
@@ -981,6 +1068,11 @@ export default function App() {
                           </summary>
                           <div className="px-3 pb-2.5 space-y-1.5 border-t border-white/[0.06]">
                             <p className="text-[11px] text-[#8A9099] pt-2">{ev.claim}</p>
+                            {ev.timestamp && (
+                              <div className="font-mono text-[9.5px] text-[#14F195]/80">
+                                Timestamp (UTC): {ev.timestamp}
+                              </div>
+                            )}
                             {ev.repair_note && (
                               <div className="font-mono text-[9.5px] text-[#FFB020]">{ev.repair_note}</div>
                             )}

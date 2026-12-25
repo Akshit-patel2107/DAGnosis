@@ -28,7 +28,7 @@ test('masks secrets, DSNs, emails, IPv4, phone numbers, and customer IDs before 
   assert.equal(result.sha256Hash.length, 64);
 
   const structView = buildRedactedStructureView(raw);
-  assert.ok(structView.includes('[MASKED]'));
+  assert.ok(structView.includes('[MASKED_SPAN]'));
   assert.equal(structView.includes('MySuperSecret'), false);
 });
 

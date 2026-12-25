@@ -63,8 +63,10 @@ export function SpatialTopologyCanvas({
 
   const positioned = useMemo<PositionedNode[]>(() => {
     if (nodes.length === 0) return [];
-    const rootNode = nodes.find((n) => n.role === 'ROOT_CAUSE') ?? nodes[0];
-    const others = nodes.filter((n) => n.node_id !== rootNode.node_id);
+    const rootNodes = nodes.filter((n) => n.role === 'ROOT_CAUSE');
+    const roots = rootNodes.length > 0 ? rootNodes : [nodes[0]];
+    const rootIds = new Set(roots.map((r) => r.node_id));
+    const others = nodes.filter((n) => !rootIds.has(n.node_id));
     const cascading = others
       .filter((n) => n.role !== 'DECOY_ALERT')
       .sort((a, b) => a.temporal_rank - b.temporal_rank);
@@ -78,7 +80,7 @@ export function SpatialTopologyCanvas({
         node,
         x,
         y,
-        isRoot: node.node_id === rootNode.node_id,
+        isRoot: rootIds.has(node.node_id),
         isDecoy: node.role === 'DECOY_ALERT',
         eventMs: evMs,
         alertMs: alMs,
@@ -88,7 +90,12 @@ export function SpatialTopologyCanvas({
       };
     };
 
-    const result: PositionedNode[] = [toItem(rootNode, 195, 250)];
+    const result: PositionedNode[] = [];
+    roots.forEach((r, idx) => {
+      const span = Math.min(240, Math.max(110, (roots.length - 1) * 140));
+      const y = roots.length === 1 ? 250 : 230 - span / 2 + (idx / Math.max(1, roots.length - 1)) * span;
+      result.push(toItem(r, 195, Math.max(105, Math.min(395, y))));
+    });
 
     cascading.forEach((n, idx) => {
       const cCount = cascading.length;

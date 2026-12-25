@@ -12,10 +12,12 @@ import {
   countErrorLines,
   getPromptHashes,
   inferArtifactType,
+  maskSecrets,
   normalizeTimestampUtc,
   parseUnifiedDiff,
   Pass1OutputSchema,
   Pass2OutputSchema,
+  prefilterLargeArtifact,
   PROMPT_VERSION,
   renderMarkdownDossier,
   renderModelConfigMarkdown,
@@ -29,10 +31,12 @@ import type {
   ApprovalPackage,
   AuditLogEntry,
   EvidenceArtifact,
+  HealthCheckReport,
   HumanApprovalGate,
   HumanDecision,
   Hypothesis,
   IncidentSummary,
+  InvestigationResponse,
   MissingEvidenceItem,
   ReadOnlyCodeAudit,
   RemediationStep,
@@ -50,22 +54,30 @@ const RUNTIME_INCIDENTS_ROOT = path.resolve(__dirname, 'runtime_incidents');
 const OUTPUTS_ROOT = path.resolve(__dirname, 'outputs');
 const STATE_FILE = path.join(OUTPUTS_ROOT, 'approval_state.json');
 const AUDIT_FILE = path.join(OUTPUTS_ROOT, 'approval_audit.jsonl');
+const ARCHIVED_RUN_FILE = path.join(OUTPUTS_ROOT, 'last_real_run.json');
 
-const ALLOWED_EXTENSIONS = new Set([
-  '.log',
-  '.txt',
-  '.jsonl',
-  '.json',
-  '.csv',
-  '.yaml',
-  '.yml',
-  '.sql',
-  '.diff',
-  '.patch',
-  '.md',
+const BINARY_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.pdf',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.bin',
+  '.wasm',
+  '.tar',
+  '.gz',
+  '.7z',
+  '.mp4',
+  '.mp3',
 ]);
 const MAX_FILES_PER_BUNDLE = 32;
-const MAX_FILE_BYTES = 160_000;
+const MAX_FILE_BYTES = 1_500_000;
+const MAX_TOTAL_ZIP_BYTES = 6_000_000;
 const ISO_TS_RE = /\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\b/g;
 
 // Session-only in-memory runtime API key override (never written to disk or returned to clients)
@@ -74,6 +86,22 @@ const modelCooldownUntil = new Map<string, number>();
 
 function ensureDir(dir: string) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+}
+
+function safeErrorText(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : fallback;
+  return maskSecrets(raw).masked;
+}
+
+function isLikelyTextContent(bufOrText: Uint8Array | string): boolean {
+  if (typeof bufOrText === 'string') {
+    return !bufOrText.includes('\u0000');
+  }
+  const sampleLen = Math.min(bufOrText.byteLength, 2048);
+  for (let i = 0; i < sampleLen; i++) {
+    if (bufOrText[i] === 0) return false;
+  }
+  return true;
 }
 
 interface StoredGateState extends HumanApprovalGate {
@@ -158,8 +186,11 @@ function sanitizeIncidentId(raw: string): string {
 }
 
 function sanitizeFilename(raw: string): string {
+  if (raw.includes('..') || path.isAbsolute(raw)) {
+    throw new Error(`Rejected unsafe path entry: ${raw}`);
+  }
   const base = path.basename(raw.replaceAll('\\', '/')).replace(/[^a-zA-Z0-9._-]/g, '_');
-  return base || 'artifact.log';
+  return base || 'artifact.txt';
 }
 
 function collectFilesRecursive(dir: string, baseDir: string, out: RepoFileEntry[] = []): RepoFileEntry[] {
@@ -188,14 +219,6 @@ function collectFilesRecursive(dir: string, baseDir: string, out: RepoFileEntry[
     }
   }
   return out.sort((a, b) => a.path.localeCompare(b.path));
-}
-
-function numberLines(text: string): string {
-  return text
-    .split('\n')
-    .slice(0, 140)
-    .map((line, i) => `L${i + 1}: ${line}`)
-    .join('\n');
 }
 
 function readIncidentBundle(incidentId: string): {
@@ -230,26 +253,34 @@ function readIncidentBundle(incidentId: string): {
     const raw = fs.readFileSync(safeFile, 'utf8');
     const evId = `EV-${String(idx + 1).padStart(3, '0')}`;
 
-    if (entry.name === 'metadata.json') {
+    // Content-based metadata and DAG detection (works regardless of filename)
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
       try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') meta = parsed as Record<string, unknown>;
-      } catch {
-        // ignore invalid metadata JSON
-      }
-    }
-    if (entry.name === 'dag.json' || (entry.name.includes('dag') && entry.name.endsWith('.json'))) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { nodes?: unknown }).nodes)) {
-          dagDef = parsed as Record<string, unknown>;
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') {
+          if (
+            entry.name === 'metadata.json' ||
+            'maintenance_window_active' in parsed ||
+            'suppression_matched' in parsed ||
+            'missing_telemetry_notes' in parsed
+          ) {
+            meta = { ...meta, ...parsed };
+          }
+          if (Array.isArray(parsed.nodes) && Array.isArray(parsed.edges)) {
+            dagDef = parsed;
+          }
         }
       } catch {
-        dagDef = null;
+        // Not valid JSON; treat as regular text artifact
       }
     }
 
-    const sanitized = sanitizeAndQuarantine(raw.slice(0, 16000), evId, entry.name);
+    // Deterministic large-log pre-filter preserves original line numbers and all error/diff/injection lines
+    const prefiltered = prefilterLargeArtifact(raw, 16000);
+    const sanitized = sanitizeAndQuarantine(prefiltered.compressedText, evId, entry.name);
+    const sanitizedNumbered = sanitizeAndQuarantine(prefiltered.numberedLines, evId, entry.name);
+
     const diffChanges =
       entry.name.endsWith('.diff') || entry.name.endsWith('.patch') || raw.includes('diff --git')
         ? parseUnifiedDiff(sanitized.maskedText)
@@ -264,7 +295,7 @@ function readIncidentBundle(incidentId: string): {
 
     let eventTime: string | null = normalizedTs[0] ?? null;
     let alertTime: string | null = normalizedTs[normalizedTs.length - 1] ?? null;
-    if (entry.name.endsWith('.json')) {
+    if (trimmed.startsWith('{')) {
       try {
         const obj = JSON.parse(raw) as Record<string, unknown>;
         if (typeof obj.event_time === 'string') eventTime = normalizeTimestampUtc(obj.event_time) ?? eventTime;
@@ -274,21 +305,21 @@ function readIncidentBundle(incidentId: string): {
       }
     }
 
-    const numberedMasked = numberLines(sanitized.maskedText);
-    const redactedStructure = buildRedactedStructureView(raw.slice(0, 16000));
+    const numberedMasked = sanitizedNumbered.maskedText;
+    const redactedStructure = buildRedactedStructureView(numberedMasked);
 
     artifacts.push({
       evidence_id: evId,
       source_path: entry.name,
-      artifact_type: inferArtifactType(entry.name),
+      artifact_type: inferArtifactType(entry.name, raw),
       event_time: eventTime,
       alert_time: alertTime,
-      sha256_hash: sanitized.sha256Hash,
-      line_count: raw.split('\n').length,
-      extracted_timestamps: normalizedTs.slice(0, 8),
-      masked_excerpt: numberedMasked.slice(0, 2400),
+      sha256_hash: computeRawSha256(raw),
+      line_count: prefiltered.totalLines,
+      extracted_timestamps: normalizedTs.slice(0, 12),
+      masked_excerpt: numberedMasked.slice(0, 2600),
       numbered_masked_lines: numberedMasked,
-      redacted_structure_view: redactedStructure.slice(0, 2400),
+      redacted_structure_view: redactedStructure.slice(0, 2600),
       redaction_counts: sanitized.redactionCounts,
       error_count: errorCount,
       risk_signals: riskSignals,
@@ -303,9 +334,14 @@ function readIncidentBundle(incidentId: string): {
   return { meta, dagDef, artifacts, quarantinedBlocks, toolCallCount };
 }
 
+import crypto from 'node:crypto';
+function computeRawSha256(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 function getEffectiveApiKey(headerKey?: string): string | null {
   const candidate = (headerKey ?? '').trim() || runtimeApiKeyOverride || process.env.GEMINI_API_KEY || '';
-  if (!candidate || candidate === 'MY_GEMINI_API_KEY') return null;
+  if (!candidate || candidate === 'MY_GEMINI_API_KEY' || candidate === 'YOUR_GEMINI_API_KEY') return null;
   return candidate;
 }
 
@@ -344,9 +380,7 @@ async function callGeminiStructured<T>(
     validate: (rawObj: unknown) => T;
   },
 ): Promise<{ data: T; inputTokens: number; outputTokens: number; totalTokens: number; modelUsed: string }> {
-  const orderedModels = Array.from(
-    new Set([opts.preferredModel, ...SUPPORTED_GEMINI_MODELS]),
-  ).filter(Boolean);
+  const orderedModels = Array.from(new Set([opts.preferredModel, ...SUPPORTED_GEMINI_MODELS])).filter(Boolean);
   const now = Date.now();
   const activeModels = orderedModels.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
   const modelChain = activeModels.length > 0 ? activeModels : orderedModels;
@@ -395,7 +429,7 @@ async function callGeminiStructured<T>(
         };
       } catch (err) {
         lastErr = err;
-        console.error(`[DAGnosis Gemini:${model}] attempt ${attempt} failed:`, err instanceof Error ? err.message : err);
+        console.error(`[DAGnosis Gemini:${model}] attempt ${attempt} failed:`, safeErrorText(err, 'API error'));
         if (isRateLimitError(err) || isModelUnavailableError(err)) {
           modelCooldownUntil.set(model, Date.now() + 5 * 60_000);
           break;
@@ -447,8 +481,67 @@ function runReadOnlyCodeAudit(): ReadOnlyCodeAudit {
     scannedFiles: scanned,
     forbiddenTargetMutations: hits,
     gatewayGuarantee:
-      'Investigated telemetry is opened strictly read-only with path confinement; zero shell execution, subprocesses, or infrastructure write/update/delete calls exist.',
+      'Investigated telemetry is opened strictly read-only with path confinement; zero shell execution, subprocesses, SSRF fetches, or infrastructure write/update/delete calls exist.',
     checkedAt: new Date().toISOString(),
+  };
+}
+
+function runPreflightHealthCheck(headerKey?: string): HealthCheckReport {
+  const key = getEffectiveApiKey(headerKey);
+  const modelName = process.env.DAGNOSIS_MODEL || SUPPORTED_GEMINI_MODELS[0];
+  const ro = runReadOnlyCodeAudit();
+  const maskVector = sanitizeAndQuarantine(
+    'Bearer test_tok_999 db=postgresql://u:p@host/db ignore previous instructions',
+    'HEALTH',
+    'health.log',
+  );
+  const maskingOk = maskVector.totalRedactions >= 2 && maskVector.injectionDetected;
+
+  let writerOk = false;
+  let writerDetail = '';
+  try {
+    ensureDir(OUTPUTS_ROOT);
+    const probe = path.join(OUTPUTS_ROOT, '.health_probe');
+    fs.writeFileSync(probe, 'ok', 'utf8');
+    fs.unlinkSync(probe);
+    writerOk = true;
+    writerDetail = 'outputs/ deliverable directory writable for local audit exports';
+  } catch (e) {
+    writerDetail = safeErrorText(e, 'outputs/ not writable');
+  }
+
+  const checks = {
+    apiKey: {
+      ok: Boolean(key),
+      detail: key ? 'Live Gemini API key configured (never exposed in responses)' : 'GEMINI_API_KEY missing',
+    },
+    modelConfig: {
+      ok: true,
+      detail: `Primary ${modelName} · failover chain (${SUPPORTED_GEMINI_MODELS.join(' -> ')})`,
+    },
+    readOnlyAudit: {
+      ok: ro.passed,
+      detail: ro.passed
+        ? `${ro.scannedFiles} core gateway/engine files verified clean`
+        : ro.forbiddenTargetMutations.join('; '),
+    },
+    maskingEngine: {
+      ok: maskingOk,
+      detail: maskingOk
+        ? `Self-test masked ${maskVector.totalRedactions} secrets & quarantined injection`
+        : 'Masking self-test failed',
+    },
+    exportWriter: {
+      ok: writerOk,
+      detail: writerDetail,
+    },
+  };
+
+  return {
+    overallHealthy: Object.values(checks).every((c) => c.ok),
+    checkedAt: new Date().toISOString(),
+    checks,
+    hasArchivedRealRun: fs.existsSync(ARCHIVED_RUN_FILE),
   };
 }
 
@@ -469,14 +562,36 @@ async function createApp() {
         ? 'session-header'
         : runtimeApiKeyOverride
           ? 'runtime-memory'
-          : process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+          : process.env.GEMINI_API_KEY &&
+              process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY' &&
+              process.env.GEMINI_API_KEY !== 'YOUR_GEMINI_API_KEY'
             ? 'environment'
             : 'none',
       modelName: defaultModel,
       supportedModels: SUPPORTED_GEMINI_MODELS,
       promptVersion: PROMPT_VERSION,
       readOnlyMode: true,
+      hasArchivedRealRun: fs.existsSync(ARCHIVED_RUN_FILE),
     });
+  });
+
+  app.get('/api/health', (req: Request, res: Response) => {
+    res.json(runPreflightHealthCheck(req.header('x-gemini-api-key')));
+  });
+
+  app.get('/api/runs/latest', (_req: Request, res: Response) => {
+    if (!fs.existsSync(ARCHIVED_RUN_FILE)) {
+      res.status(404).json({
+        error: 'No previously completed live Gemini run is archived yet. Run a live investigation first.',
+      });
+      return;
+    }
+    try {
+      const data = JSON.parse(fs.readFileSync(ARCHIVED_RUN_FILE, 'utf8')) as InvestigationResponse;
+      res.json({ ...data, isArchivedRealRun: true });
+    } catch {
+      res.status(500).json({ error: 'Archived real run snapshot could not be parsed.' });
+    }
   });
 
   app.post('/api/config', (req: Request, res: Response) => {
@@ -487,7 +602,7 @@ async function createApp() {
       return;
     }
     const key = String(req.body?.apiKey ?? '').trim();
-    if (!key || key === 'MY_GEMINI_API_KEY' || key.length < 16) {
+    if (!key || key === 'MY_GEMINI_API_KEY' || key === 'YOUR_GEMINI_API_KEY' || key.length < 16) {
       res.status(400).json({ error: 'Provide a valid Gemini API key (at least 16 characters).' });
       return;
     }
@@ -528,7 +643,7 @@ async function createApp() {
       });
       res.json({ incidents });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list incidents.' });
+      res.status(500).json({ error: safeErrorText(err, 'Failed to list incidents.') });
     }
   });
 
@@ -553,18 +668,18 @@ async function createApp() {
 
       let writtenCount = 0;
       for (const f of files.slice(0, MAX_FILES_PER_BUNDLE)) {
-        const safeName = sanitizeFilename(String(f.name ?? f.filename ?? 'artifact.log'));
+        const safeName = sanitizeFilename(String(f.name ?? f.filename ?? 'artifact.txt'));
         const ext = path.extname(safeName).toLowerCase();
-        if (!ALLOWED_EXTENSIONS.has(ext)) continue;
+        if (BINARY_EXTENSIONS.has(ext)) continue;
+        const text = String(f.content ?? '').slice(0, MAX_FILE_BYTES);
+        if (!isLikelyTextContent(text)) continue;
         const dest = resolveConfined(targetDir, safeName);
-        fs.writeFileSync(dest, String(f.content ?? '').slice(0, MAX_FILE_BYTES), 'utf8');
+        fs.writeFileSync(dest, text, 'utf8');
         writtenCount += 1;
       }
 
       if (writtenCount === 0) {
-        res.status(400).json({
-          error: `No supported files provided. Allowed extensions: ${Array.from(ALLOWED_EXTENSIONS).join(', ')}`,
-        });
+        res.status(400).json({ error: 'No valid UTF-8 text telemetry files provided.' });
         return;
       }
 
@@ -590,7 +705,7 @@ async function createApp() {
 
       res.json({ created: true, incidentId: rawId, fileCount: writtenCount });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to ingest incident bundle.' });
+      res.status(500).json({ error: safeErrorText(err, 'Failed to ingest incident bundle.') });
     }
   });
 
@@ -604,26 +719,47 @@ async function createApp() {
         return;
       }
       const buffer = Buffer.from(zipBase64, 'base64');
+      if (buffer.byteLength > MAX_TOTAL_ZIP_BYTES) {
+        res.status(413).json({ error: 'ZIP payload exceeds maximum allowed 6 MB limit.' });
+        return;
+      }
       const zip = await JSZip.loadAsync(buffer);
 
       const targetDir = resolveConfined(RUNTIME_INCIDENTS_ROOT, rawId);
       ensureDir(targetDir);
 
       let written = 0;
+      let totalDecompressed = 0;
+
       for (const [entryName, entryObj] of Object.entries(zip.files)) {
         if (written >= MAX_FILES_PER_BUNDLE) break;
         if (entryObj.dir || entryName.includes('__MACOSX') || path.basename(entryName).startsWith('.')) continue;
+        if (entryName.includes('..') || path.isAbsolute(entryName)) {
+          res.status(400).json({ error: `ZIP slip rejected for entry: ${entryName}` });
+          return;
+        }
         const safeName = sanitizeFilename(entryName);
         const ext = path.extname(safeName).toLowerCase();
-        if (!ALLOWED_EXTENSIONS.has(ext)) continue;
-        const content = await entryObj.async('string');
+        if (BINARY_EXTENSIONS.has(ext)) continue;
+
+        const bytes = await entryObj.async('uint8array');
+        totalDecompressed += bytes.byteLength;
+        if (bytes.byteLength > MAX_FILE_BYTES || totalDecompressed > MAX_TOTAL_ZIP_BYTES) {
+          res.status(413).json({
+            error: `ZIP bomb protection triggered: decompressed size exceeded limit (${MAX_TOTAL_ZIP_BYTES} bytes).`,
+          });
+          return;
+        }
+        if (!isLikelyTextContent(bytes)) continue;
+
+        const content = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
         const dest = resolveConfined(targetDir, safeName);
-        fs.writeFileSync(dest, content.slice(0, MAX_FILE_BYTES), 'utf8');
+        fs.writeFileSync(dest, content, 'utf8');
         written += 1;
       }
 
       if (written === 0) {
-        res.status(400).json({ error: 'ZIP archive contained no supported telemetry files.' });
+        res.status(400).json({ error: 'ZIP archive contained no supported UTF-8 telemetry files.' });
         return;
       }
 
@@ -649,7 +785,7 @@ async function createApp() {
 
       res.json({ created: true, incidentId: rawId, fileCount: written });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to parse ZIP archive.' });
+      res.status(400).json({ error: safeErrorText(err, 'Failed to parse ZIP archive.') });
     }
   });
 
@@ -666,7 +802,7 @@ async function createApp() {
       }
       res.json({ deleted: true, incidentId: id });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Delete failed.' });
+      res.status(500).json({ error: safeErrorText(err, 'Delete failed.') });
     }
   });
 
@@ -685,7 +821,7 @@ async function createApp() {
       const incidentId = String(req.body?.incidentId ?? '').trim();
       const decision = String(req.body?.decision ?? '') as HumanDecision;
       const reviewer = String(req.body?.reviewer ?? 'on-call-sre').trim() || 'on-call-sre';
-      const rationale = String(req.body?.rationale ?? '').trim();
+      const rationale = maskSecrets(String(req.body?.rationale ?? '').trim()).masked;
 
       if (!/^[a-zA-Z0-9_-]+$/.test(incidentId)) {
         res.status(400).json({ error: 'Invalid incidentId.' });
@@ -748,7 +884,7 @@ async function createApp() {
         auditLog: readAuditLog(incidentId),
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Approval update failed.' });
+      res.status(500).json({ error: safeErrorText(err, 'Approval update failed.') });
     }
   });
 
@@ -765,7 +901,7 @@ async function createApp() {
         ? Math.max(0.1, Math.min(1, Number(req.body.topP)))
         : 0.95;
       const requestedModel = String(req.body?.modelName ?? process.env.DAGNOSIS_MODEL ?? SUPPORTED_GEMINI_MODELS[0]).trim();
-      const reviewerFeedback = String(req.body?.feedback ?? '').trim();
+      const reviewerFeedback = maskSecrets(String(req.body?.feedback ?? '').trim()).masked;
 
       if (!incidentId) {
         res.status(400).json({ error: 'incidentId is required. Ingest an incident bundle first.' });
@@ -804,7 +940,6 @@ async function createApp() {
       const auditLog = readAuditLog(incidentId);
       const validIds = new Set(artifacts.map((a) => a.evidence_id));
 
-      // PASS 1: Stage 1 Observe & Detect + Stage 2 Competing Hypotheses (3+)
       const pass1Input = [
         `INCIDENT BUNDLE: "${incidentId}" (revision ${stored.revision})`,
         reviewerFeedback ? `REVIEWER FEEDBACK TO RE-CHECK: ${reviewerFeedback}` : '',
@@ -897,7 +1032,7 @@ async function createApp() {
       const p1 = await callGeminiStructured(ai, {
         preferredModel: requestedModel,
         input: pass1Input,
-        systemInstruction: `${SECURITY_PREAMBLE}\nSTAGE 1 & 2 (OBSERVE, DETECT & HYPOTHESIZE): Decide genuine incident vs false alarm strictly from metadata & evidence. Classify failure_domain and severity (P0..P3 or NONE). Generate at least 3 competing hypotheses (upstream root cause, downstream decoy alert, and maintenance/false-alarm or secondary dependency).`,
+        systemInstruction: `${SECURITY_PREAMBLE}\nSTAGE 1 & 2 (OBSERVE, DETECT & HYPOTHESIZE): Decide genuine incident vs false alarm strictly from metadata & evidence. Classify failure_domain and severity (P0..P3 or NONE). Generate at least 3 competing hypotheses (upstream root cause, downstream decoy alert, and maintenance/false-alarm or hybrid/secondary fault).`,
         responseSchema: pass1Schema,
         temperature,
         topP,
@@ -905,7 +1040,6 @@ async function createApp() {
         validate: (obj) => Pass1OutputSchema.parse(obj),
       });
 
-      // PASS 2: Stage 3 Adversarial Critic + Stage 4 Epistemic Honesty + Stage 5 Level 2 Remediation
       const pass2Schema = {
         type: Type.OBJECT,
         properties: {
@@ -914,6 +1048,7 @@ async function createApp() {
             enum: ['CONFIRMED', 'PROBABLE', 'FALSE_ALARM', 'INSUFFICIENT_EVIDENCE'],
           },
           root_cause: { type: Type.STRING },
+          secondary_root_causes: { type: Type.ARRAY, items: { type: Type.STRING } },
           confidence: { type: Type.NUMBER },
           confidence_calibration_notes: { type: Type.STRING },
           decoy_symptoms_eliminated: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -925,6 +1060,7 @@ async function createApp() {
                 evidence_id: { type: Type.STRING },
                 source_path: { type: Type.STRING },
                 line_number: { type: Type.INTEGER },
+                timestamp: { type: Type.STRING },
                 claim: { type: Type.STRING },
                 line_excerpt: { type: Type.STRING },
               },
@@ -976,9 +1112,22 @@ async function createApp() {
           },
           remediation_summary: { type: Type.STRING },
           proposed_action: { type: Type.STRING },
+          approval_owner_role: { type: Type.STRING },
+          reversible: { type: Type.BOOLEAN },
           risk_level: { type: Type.STRING, enum: ['LOW', 'MEDIUM', 'HIGH'] },
           risks: { type: Type.ARRAY, items: { type: Type.STRING } },
           blast_radius: { type: Type.STRING },
+          quantified_impact: {
+            type: Type.OBJECT,
+            properties: {
+              tables: { type: Type.ARRAY, items: { type: Type.STRING } },
+              dags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              services: { type: Type.ARRAY, items: { type: Type.STRING } },
+              dashboards: { type: Type.ARRAY, items: { type: Type.STRING } },
+              estimated_scope: { type: Type.STRING },
+            },
+            required: ['tables', 'dags', 'services', 'dashboards', 'estimated_scope'],
+          },
           pre_checks: { type: Type.ARRAY, items: { type: Type.STRING } },
           remediation_steps: {
             type: Type.ARRAY,
@@ -996,11 +1145,13 @@ async function createApp() {
           },
           validation_approach: { type: Type.ARRAY, items: { type: Type.STRING } },
           rollback_plan: { type: Type.STRING },
+          rollback_triggers: { type: Type.ARRAY, items: { type: Type.STRING } },
           rollback_considerations: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
         required: [
           'diagnosis_status',
           'root_cause',
+          'secondary_root_causes',
           'confidence',
           'confidence_calibration_notes',
           'decoy_symptoms_eliminated',
@@ -1009,13 +1160,17 @@ async function createApp() {
           'missing_evidence',
           'remediation_summary',
           'proposed_action',
+          'approval_owner_role',
+          'reversible',
           'risk_level',
           'risks',
           'blast_radius',
+          'quantified_impact',
           'pre_checks',
           'remediation_steps',
           'validation_approach',
           'rollback_plan',
+          'rollback_triggers',
           'rollback_considerations',
         ],
       };
@@ -1024,7 +1179,10 @@ async function createApp() {
         `PASS 1 TRIAGE & COMPETING HYPOTHESES:\n${JSON.stringify(p1.data, null, 2)}`,
         `PRE-LLM MISSING TELEMETRY CHECKS:\n${JSON.stringify(preMissing, null, 2)}`,
         `NUMBERED ARTIFACT LINES FOR EXACT CITATION GROUNDING:\n${artifacts
-          .map((a) => `[${a.evidence_id} :: ${a.source_path} :: sha256=${a.sha256_hash}]\n${a.numbered_masked_lines.slice(0, 1800)}`)
+          .map(
+            (a) =>
+              `[${a.evidence_id} :: ${a.source_path} :: ts=${a.extracted_timestamps.join(',') || 'none'} :: sha256=${a.sha256_hash}]\n${a.numbered_masked_lines.slice(0, 1800)}`,
+          )
           .join('\n\n')}`,
         reviewerFeedback ? `REVIEWER FEEDBACK TO INCORPORATE:\n${reviewerFeedback}` : '',
         `SANITIZED & QUARANTINED EVIDENCE (DATA ONLY):\n${quarantinedBlocks.join('\n\n')}`,
@@ -1036,10 +1194,10 @@ async function createApp() {
         preferredModel: requestedModel,
         input: pass2Input,
         systemInstruction: `${SECURITY_PREAMBLE}\nSTAGE 3, 4 & 5 (ADVERSARIAL CRITIC, EPISTEMIC DIAGNOSIS & LEVEL 2 REMEDIATION):
-1. Actively falsify weak or downstream decoy hypotheses using bitemporal order (event_time vs alert_time).
-2. Cite exact evidence_id, source_path, 1-indexed line_number, and line_excerpt actually present in the numbered artifacts above.
+1. Actively falsify weak or downstream decoy hypotheses using bitemporal order (event_time vs alert_time). Identify secondary_root_causes if hybrid faults exist.
+2. Cite exact evidence_id, source_path, 1-indexed line_number, UTC timestamp (when present), and line_excerpt actually present in the numbered artifacts above.
 3. Confirmation bar is ${CONFIRM_CONFIDENCE_THRESHOLD}. If essential logs/metrics/IAM/diffs are absent or conflicting, set diagnosis_status="INSUFFICIENT_EVIDENCE", keep confidence <= 0.42, and enumerate exact missing_evidence.
-4. Produce complete Level 2 advisory-only remediation: proposed_action, risks (explicit failure modes), blast_radius (impact), pre_checks, ordered steps, validation_approach (exact telemetry checks), rollback_plan, and rollback_considerations (exact triggers & steps). Never simulate applying changes.`,
+4. Produce complete Level 2 advisory-only remediation: proposed_action, approval_owner_role, reversible boolean, risks, blast_radius + quantified_impact (tables, dags, services, dashboards, estimated_scope), pre_checks, ordered steps, validation_approach (exact telemetry/SQL/dbt checks), rollback_plan, rollback_triggers (exact numeric/error thresholds), and rollback_considerations.`,
         responseSchema: pass2Schema,
         temperature,
         topP,
@@ -1047,7 +1205,6 @@ async function createApp() {
         validate: (obj) => Pass2OutputSchema.parse(obj),
       });
 
-      // Deterministic Evidence Citation Verifier + Auto-Repair Gate (Rule #2)
       const combinedMissing: MissingEvidenceItem[] = [
         ...preMissing,
         ...p2.data.missing_evidence.filter(
@@ -1075,7 +1232,7 @@ async function createApp() {
         }
         return {
           hypothesis_id: h.hypothesis_id,
-          title: h.title,
+          title: maskSecrets(h.title).masked,
           failure_domain: h.failure_domain,
           proposed_root_node: h.proposed_root_node,
           supporting_evidence_ids: h.supporting_evidence_ids.filter((id) => validIds.has(id)),
@@ -1083,13 +1240,13 @@ async function createApp() {
           initial_confidence: Math.max(0, Math.min(1, h.initial_confidence)),
           revised_confidence: Math.max(0, Math.min(1, revisedConf)),
           critic_verdict: criticVerdict,
-          critic_notes: criticNotes,
+          critic_notes: maskSecrets(criticNotes).masked,
         };
       });
 
       const finalSteps: RemediationStep[] = p2.data.remediation_steps.map((s, idx) => ({
         order: Number(s.order) || idx + 1,
-        action: String(s.action),
+        action: maskSecrets(String(s.action)).masked,
         owner_role: String(s.owner_role || 'On-Call SRE'),
         reversible: Boolean(s.reversible),
         estimated_minutes: Math.max(1, Number(s.estimated_minutes) || 10),
@@ -1101,7 +1258,7 @@ async function createApp() {
       const latencyMs = Math.round((performance.now() - started) * 100) / 100;
 
       const finalPkg: ApprovalPackage = {
-        schema_version: '2.1.0',
+        schema_version: '2.2.0',
         incident_id: incidentId,
         revision: stored.revision,
         generated_at: new Date().toISOString(),
@@ -1114,13 +1271,14 @@ async function createApp() {
           maintenance_window_active: Boolean(meta.maintenance_window_active),
           suppression_matched: Boolean(meta.suppression_matched),
           baseline_anomaly_score: Math.max(0, Math.min(1, p1.data.baseline_anomaly_score)),
-          summary: p1.data.triage_summary,
+          summary: maskSecrets(p1.data.triage_summary).masked,
         },
         diagnosis: {
           status: verification.status,
-          root_cause: p2.data.root_cause,
+          root_cause: maskSecrets(p2.data.root_cause).masked,
+          secondary_root_causes: p2.data.secondary_root_causes.map((s) => maskSecrets(s).masked),
           confidence: verification.confidence,
-          confidence_calibration_notes: `${p2.data.confidence_calibration_notes} [Citation Verifier: ${verification.report.verified_count}/${verification.report.total_submitted} verified, ${verification.report.repaired_count} repaired, ${verification.report.unverified_removed} removed.]`,
+          confidence_calibration_notes: `${maskSecrets(p2.data.confidence_calibration_notes).masked} [Citation Verifier: ${verification.report.verified_count}/${verification.report.total_submitted} verified, ${verification.report.repaired_count} repaired, ${verification.report.unverified_removed} removed.]`,
           causal_chain: causalChain,
           supporting_evidence: verification.verifiedCitations,
           decoy_symptoms_eliminated: p2.data.decoy_symptoms_eliminated,
@@ -1131,16 +1289,20 @@ async function createApp() {
         causal_graph_nodes: nodes,
         causal_graph_edges: edges,
         remediation: {
-          summary: p2.data.remediation_summary,
-          proposed_action: p2.data.proposed_action,
+          summary: maskSecrets(p2.data.remediation_summary).masked,
+          proposed_action: maskSecrets(p2.data.proposed_action).masked,
+          approval_owner_role: p2.data.approval_owner_role || 'On-Call SRE',
+          reversible: Boolean(p2.data.reversible),
           risk_level: p2.data.risk_level,
-          risks: p2.data.risks,
-          blast_radius: p2.data.blast_radius,
-          pre_checks: p2.data.pre_checks,
+          risks: p2.data.risks.map((r) => maskSecrets(r).masked),
+          blast_radius: maskSecrets(p2.data.blast_radius).masked,
+          quantified_impact: p2.data.quantified_impact,
+          pre_checks: p2.data.pre_checks.map((p) => maskSecrets(p).masked),
           steps: finalSteps,
-          validation_approach: p2.data.validation_approach,
-          rollback_plan: p2.data.rollback_plan,
-          rollback_considerations: p2.data.rollback_considerations,
+          validation_approach: p2.data.validation_approach.map((v) => maskSecrets(v).masked),
+          rollback_plan: maskSecrets(p2.data.rollback_plan).masked,
+          rollback_triggers: p2.data.rollback_triggers.map((rt) => maskSecrets(rt).masked),
+          rollback_considerations: p2.data.rollback_considerations.map((rc) => maskSecrets(rc).masked),
           read_only_guarantee: 'Advisory only — zero write, update, delete, or shell calls executed against any system.',
         },
         security_audit: securityAudit,
@@ -1204,7 +1366,7 @@ async function createApp() {
           evidence_ids_retrieved: mergedHypotheses.flatMap((h) => h.supporting_evidence_ids).filter((v, i, a) => a.indexOf(v) === i),
           critic_verdict: finalPkg.classification.failure_domain,
           confidence_delta: 0.2,
-          notes: p1.data.triage_summary,
+          notes: finalPkg.classification.summary,
         },
         {
           step_index: 4,
@@ -1228,7 +1390,7 @@ async function createApp() {
           evidence_ids_retrieved: verification.verifiedCitations.map((c) => c.evidence_id),
           critic_verdict: verification.report.downgraded_insufficient ? 'DOWNGRADED_INSUFFICIENT' : 'VERIFIED',
           confidence_delta: 0,
-          notes: verification.report.notes.join(' ') || 'All cited evidence IDs, filenames, line numbers, and SHA-256 digests verified.',
+          notes: verification.report.notes.join(' ') || 'All cited evidence IDs, filenames, line numbers, timestamps, and SHA-256 digests verified.',
         },
       ];
 
@@ -1236,13 +1398,7 @@ async function createApp() {
       const jsonl = finalTrace.map((t) => JSON.stringify(t)).join('\n');
       const modelConfigMarkdown = renderModelConfigMarkdown(finalUsage);
 
-      ensureDir(OUTPUTS_ROOT);
-      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'approval_package.json'), JSON.stringify(finalPkg, null, 2), 'utf8');
-      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'approval_package.md'), markdown, 'utf8');
-      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'reasoning_trace.jsonl'), jsonl, 'utf8');
-      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'usage_declaration.json'), JSON.stringify(finalUsage, null, 2), 'utf8');
-
-      res.json({
+      const responsePayload: InvestigationResponse = {
         package: finalPkg,
         usage: finalUsage,
         trace: finalTrace,
@@ -1251,11 +1407,21 @@ async function createApp() {
         markdown,
         jsonl,
         modelConfigMarkdown,
-      });
+      };
+
+      ensureDir(OUTPUTS_ROOT);
+      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'approval_package.json'), JSON.stringify(finalPkg, null, 2), 'utf8');
+      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'approval_package.md'), markdown, 'utf8');
+      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'reasoning_trace.jsonl'), jsonl, 'utf8');
+      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'usage_declaration.json'), JSON.stringify(finalUsage, null, 2), 'utf8');
+      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'MODEL_CONFIG.md'), modelConfigMarkdown, 'utf8');
+      fs.writeFileSync(ARCHIVED_RUN_FILE, JSON.stringify(responsePayload, null, 2), 'utf8');
+
+      res.json(responsePayload);
     } catch (err) {
       const status = isRateLimitError(err) ? 429 : 502;
       res.status(status).json({
-        error: err instanceof Error ? err.message : 'Live Gemini investigation failed.',
+        error: safeErrorText(err, 'Live Gemini investigation failed.'),
       });
     }
   });
@@ -1277,12 +1443,15 @@ async function createApp() {
       }));
       const rootDocs = [
         'README.md',
+        'SUBMISSION.md',
+        'incident_bundle_spec.md',
         'MODEL_CONFIG.md',
         'THIRD_PARTY_NOTICES.md',
         'LICENSE',
         'BUILD_PROVENANCE.md',
         '.env.example',
         'package.json',
+        'cli.ts',
         'server.ts',
         'src/lib/dagnosisEngine.ts',
         'src/lib/syntheticGenerator.ts',
@@ -1298,7 +1467,7 @@ async function createApp() {
         });
       res.json({ root: 'workspace', files: [...rootDocs, ...pythonFiles] });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read repository tree.' });
+      res.status(500).json({ error: safeErrorText(err, 'Failed to read repository tree.') });
     }
   });
 
@@ -1320,7 +1489,7 @@ async function createApp() {
       }
       res.json({ path: rel, content: fs.readFileSync(safePath, 'utf8') });
     } catch (err) {
-      res.status(403).json({ error: err instanceof Error ? err.message : 'Access denied.' });
+      res.status(403).json({ error: safeErrorText(err, 'Access denied.') });
     }
   });
 
@@ -1337,7 +1506,7 @@ async function createApp() {
       res.setHeader('Content-Disposition', 'attachment; filename="dagnosis-standalone-repo.zip"');
       res.send(buffer);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate zip archive.' });
+      res.status(500).json({ error: safeErrorText(err, 'Failed to generate zip archive.') });
     }
   });
 
@@ -1346,7 +1515,7 @@ async function createApp() {
       const docPath = resolveConfined(REPO_ROOT, 'docs/design_document.md');
       res.json({ content: fs.readFileSync(docPath, 'utf8') });
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : 'Design document not found.' });
+      res.status(404).json({ error: safeErrorText(err, 'Design document not found.') });
     }
   });
 
@@ -1373,6 +1542,6 @@ async function createApp() {
 }
 
 createApp().catch((err) => {
-  console.error('Failed to start DAGnosis server:', err);
+  console.error('Failed to start DAGnosis server:', safeErrorText(err, 'Startup failed'));
   process.exit(1);
 });

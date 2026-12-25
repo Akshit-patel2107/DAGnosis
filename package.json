@@ -5,12 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "cli": "tsx cli.ts",
     "build": "vite build",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('fs');['dist','server.js'].forEach(p=>fs.rmSync(p,{recursive:true,force:true}))\"",
     "lint": "tsc --noEmit",
-    "test": "node --test src/lib/dagnosisEngine.test.ts"
+    "test": "node --test tests/dagnosis.test.ts src/lib/dagnosisEngine.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

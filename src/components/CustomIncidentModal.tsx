@@ -17,7 +17,7 @@ interface PendingFile {
   size: number;
 }
 
-const SUPPORTED_EXT_RE = /\.(log|txt|jsonl|json|csv|yaml|yml|sql|diff|patch|md)$/i;
+const BINARY_EXT_RE = /\.(png|jpg|jpeg|gif|webp|pdf|exe|dll|so|dylib|bin|wasm|tar|gz|7z|mp4|mp3)$/i;
 
 export function CustomIncidentModal({ open, onClose, onCreated }: CustomIncidentModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -56,12 +56,13 @@ export function CustomIncidentModal({ open, onClose, onCreated }: CustomIncident
     const loaded: PendingFile[] = [];
     for (const file of picked) {
       if (loaded.length >= 32) break;
-      if (!SUPPORTED_EXT_RE.test(file.name)) continue;
+      if (BINARY_EXT_RE.test(file.name)) continue;
       const content = await file.text();
-      loaded.push({ name: file.name, content: content.slice(0, 160_000), size: file.size });
+      if (content.includes('\u0000')) continue;
+      loaded.push({ name: file.name, content: content.slice(0, 1_500_000), size: file.size });
     }
     if (loaded.length === 0) {
-      setError('No supported telemetry extensions (.log, .txt, .json, .jsonl, .csv, .sql, .yaml, .diff, .patch, .md, .zip) found.');
+      setError('No readable UTF-8 telemetry files found (binary files skipped).');
       return;
     }
     setFiles((prev) => [...prev, ...loaded].slice(0, 32));
@@ -287,7 +288,6 @@ export function CustomIncidentModal({ open, onClose, onCreated }: CustomIncident
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept=".zip,.log,.txt,.jsonl,.json,.csv,.yaml,.yml,.sql,.diff,.patch,.md"
                   className="hidden"
                   onChange={(e) => void ingestPickedFiles(e.target.files)}
                 />
@@ -304,7 +304,7 @@ export function CustomIncidentModal({ open, onClose, onCreated }: CustomIncident
                   Drop unseen incident files or a .zip archive here
                 </div>
                 <div className="font-mono text-[10px] text-[#8A9099] mt-1.5">
-                  .log .txt .jsonl .json .csv .yaml .yml .sql .diff .patch .md .zip
+                  .log .txt .jsonl .json .csv .yaml .sql .diff .patch .md .zip or unknown UTF-8 text
                 </div>
                 <div className="mt-3 flex items-center justify-center gap-2">
                   <button

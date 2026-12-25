@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Eye, Lock, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Eye, Lock, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type {
   ApprovalPackage,
   EvidenceArtifact,
+  HealthCheckReport,
   ReadOnlyCodeAudit,
   SanitizationResult,
   UsageDeclaration,
@@ -22,20 +23,21 @@ export function SecuritySandbox({ artifacts, incidentId, pkg, usage }: SecurityS
   const [error, setError] = useState<string | null>(null);
   const [auditViewByEv, setAuditViewByEv] = useState<Record<string, 'masked' | 'structure' | 'quarantine'>>({});
   const [codeAudit, setCodeAudit] = useState<ReadOnlyCodeAudit | null>(null);
+  const [healthReport, setHealthReport] = useState<HealthCheckReport | null>(null);
 
-  useEffect(() => {
-    let active = true;
+  const loadHealthAndAudit = () => {
     fetch('/api/compliance-audit')
       .then((r) => r.json())
-      .then((data) => {
-        if (active) setCodeAudit(data as ReadOnlyCodeAudit);
-      })
-      .catch(() => {
-        // ignore transient error
-      });
-    return () => {
-      active = false;
-    };
+      .then((data) => setCodeAudit(data as ReadOnlyCodeAudit))
+      .catch(() => {});
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((data) => setHealthReport(data as HealthCheckReport))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadHealthAndAudit();
   }, []);
 
   async function runSanitize() {
@@ -114,16 +116,40 @@ export function SecuritySandbox({ artifacts, incidentId, pkg, usage }: SecurityS
       <div className="arch-panel rounded-[6px] p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="micro-label text-[#14F195]">Live Compliance &amp; Code-Audit Proof</div>
+            <div className="micro-label text-[#14F195]">Live Compliance, Pre-Flight Health &amp; Code-Audit Proof</div>
             <h2 className="font-display text-2xl font-semibold tracking-[-0.025em] text-[#F4F1EA] mt-1">
-              Security, Read-Only &amp; Rule-Compliance Checklist
+              Security, Read-Only &amp; Pre-Flight Health Check
             </h2>
           </div>
-          <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.12em] px-2.5 py-1 rounded-[4px] border border-[#14F195]/40 text-[#14F195] bg-[#14F195]/[0.08]">
-            <Lock className="w-3 h-3" />
-            Read-Only Enforced
-          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadHealthAndAudit}
+              className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.1em] px-2.5 py-1 rounded-[4px] border border-white/[0.14] text-[#F4F1EA] hover:border-white/30 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3 text-[#14F195]" />
+              Re-Check Health
+            </button>
+            <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.12em] px-2.5 py-1 rounded-[4px] border border-[#14F195]/40 text-[#14F195] bg-[#14F195]/[0.08]">
+              <Lock className="w-3 h-3" />
+              Read-Only Enforced
+            </span>
+          </div>
         </div>
+
+        {healthReport && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-1">
+            {Object.entries(healthReport.checks).map(([key, chk]) => (
+              <div key={key} className="arch-surface rounded-[4px] p-3 space-y-1">
+                <div className="flex items-center justify-between font-mono text-[9.5px] uppercase tracking-[0.1em]">
+                  <span className="text-[#8A9099]">{key}</span>
+                  <span className={chk.ok ? 'text-[#14F195]' : 'text-[#FF4D00]'}>{chk.ok ? 'PASS' : 'FAIL'}</span>
+                </div>
+                <div className="font-mono text-[10px] text-[#F4F1EA]/85 leading-snug">{chk.detail}</div>
+              </div>
+            ))}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
           {complianceItems.map((item) => (
