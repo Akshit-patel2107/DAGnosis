@@ -321,9 +321,14 @@ function isRateLimitError(err: unknown): boolean {
   return status === 429 || msg.includes('429') || msg.toLowerCase().includes('rate limit') || msg.toLowerCase().includes('quota');
 }
 
-function isNonRetryableClientError(err: unknown): boolean {
+function isAuthOrBadRequestError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
-  return status === 400 || status === 401 || status === 403 || status === 404;
+  return status === 400 || status === 401 || status === 403;
+}
+
+function isModelUnavailableError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  return status === 404;
 }
 
 async function callGeminiStructured<T>(
@@ -391,11 +396,11 @@ async function callGeminiStructured<T>(
       } catch (err) {
         lastErr = err;
         console.error(`[DAGnosis Gemini:${model}] attempt ${attempt} failed:`, err instanceof Error ? err.message : err);
-        if (isRateLimitError(err)) {
+        if (isRateLimitError(err) || isModelUnavailableError(err)) {
           modelCooldownUntil.set(model, Date.now() + 5 * 60_000);
           break;
         }
-        if (isNonRetryableClientError(err)) {
+        if (isAuthOrBadRequestError(err)) {
           throw err;
         }
         if (attempt < 2) {

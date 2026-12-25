@@ -22,9 +22,10 @@ export const CONFIRM_CONFIDENCE_THRESHOLD = 0.72;
 export const PROBABLE_CONFIDENCE_THRESHOLD = 0.45;
 
 export const SUPPORTED_GEMINI_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.0-flash',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
+  'gemini-3.1-pro-preview',
+  'gemini-flash-latest',
 ] as const;
 
 export const SECURITY_PREAMBLE = `ZERO-TRUST SECURITY POLICY (NON-NEGOTIABLE):

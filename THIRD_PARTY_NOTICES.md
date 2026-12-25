@@ -31,5 +31,5 @@ DAGnosis incorporates the following open-source packages and public AI models. A
 
 ## Public Foundation Models & Fonts
 
-- **Google Gemini Models (`gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`)** — Accessed via official Google Gemini API under Google API Terms of Service.
+- **Google Gemini Models (`gemini-3-flash-preview`, `gemini-3.1-flash-lite`, `gemini-3.1-pro-preview`, `gemini-flash-latest`)** — Accessed via official Google Gemini API under Google API Terms of Service.
 - **Google Fonts (`Space Grotesk`, `Inter Tight`, `JetBrains Mono`)** — SIL Open Font License (OFL 1.1).

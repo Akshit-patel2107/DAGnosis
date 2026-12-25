@@ -101,7 +101,7 @@ python agent.py --incident /path/to/unseen_incident_bundle
 | Variable | Default | Description |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | *(required for live runs)* | Google Gemini API key (`@google/genai`). Can also be supplied per-session in RAM via the UI Config drawer (`POST /api/config`). |
-| `DAGNOSIS_MODEL` | `gemini-2.5-flash` | Default Gemini model (`gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`). |
+| `DAGNOSIS_MODEL` | `gemini-3-flash-preview` | Default Gemini model (`gemini-3-flash-preview`, `gemini-3.1-flash-lite`, `gemini-3.1-pro-preview`, `gemini-flash-latest`). |
 | `DAGNOSIS_TEMPERATURE` | `0.1` | Sampling temperature (`0.0` – `1.0`) logged in `usage_declaration.json`. |
 | `DAGNOSIS_SEED` | `42` | Reproducibility seed logged in `usage_declaration.json`. |
 | `PORT` | `3000` | Express server & Vite dev/prod port. |

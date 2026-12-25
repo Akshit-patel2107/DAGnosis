@@ -6,7 +6,7 @@ This document records the exact LLM models, sampling parameters, prompt template
 
 | Role | Default Model | Selectable Alternatives | Failover Behavior |
 | --- | --- | --- | --- |
-| Primary Reasoning & Critic | `gemini-2.5-flash` | `gemini-2.5-pro`, `gemini-2.0-flash` | Automatic rate-limit failover across configured Gemini models; zero offline/mock fallback |
+| Primary Reasoning & Critic | `gemini-3-flash-preview` | `gemini-3.1-flash-lite`, `gemini-3.1-pro-preview`, `gemini-flash-latest` | Automatic 404/429 failover across configured Gemini models; zero offline/mock fallback |
 
 ## 2. Sampling & Reproducibility Defaults
 
