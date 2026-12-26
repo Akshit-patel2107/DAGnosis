@@ -1,0 +1,28 @@
+{
+  "id": "data_pipeline",
+  "failure_domain": "DATA_PIPELINE",
+  "display_name": "Data Pipeline / Orchestration Failure",
+  "description": "Airflow/Dagster/Dataflow/streaming worker orchestration failures, stalled tasks, checkpoint corruption, or upstream dependency delays.",
+  "evidence_sources_to_check": [
+    "Scheduler and worker task logs (.log, .jsonl)",
+    "Pipeline DAG definition and task dependency configs (.json, .yaml)",
+    "Throughput, lag, and task retry metrics (.csv)",
+    "Recent pipeline code or config commits (.diff, .patch)"
+  ],
+  "common_hypotheses": [
+    "Upstream ingestion or extraction job failed before downstream transform triggered",
+    "Worker OOM/concurrency bottleneck stalled streaming consumer checkpoint",
+    "Downstream BI/SLA freshness alert is a cascading symptom of an upstream task failure"
+  ],
+  "critic_checks": [
+    "Verify earliest event_time precedes downstream alert_time across DAG edges",
+    "Eliminate downstream dashboard/SLA alerts firing after the root task failure",
+    "Confirm whether retry storms or backfills explain secondary latency"
+  ],
+  "validation_strategy": [
+    "Confirm upstream task completes with exit status 0 and lag < 60s",
+    "Verify downstream partition row count matches rolling 7-day baseline (+/-10%)",
+    "Verify zero ERROR/FATAL log lines over a 15-minute observation window"
+  ],
+  "recommended_action_types": ["config", "code", "infra"]
+}

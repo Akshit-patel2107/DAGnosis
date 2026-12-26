@@ -1,0 +1,27 @@
+{
+  "id": "infra_or_config_change",
+  "failure_domain": "INFRA_OR_CONFIG_CHANGE",
+  "display_name": "Infrastructure or Config Change",
+  "description": "Kubernetes/Helm memory limits, OOMKills, concurrency caps, timeout misconfigurations, or environment flag regressions.",
+  "evidence_sources_to_check": [
+    "Helm/Terraform/YAML config diffs (.diff, .yaml, .yml)",
+    "Pod/container exit logs (OOMKilled, CrashLoopBackOff, timeout)",
+    "CPU, memory, and concurrency metrics (.csv)"
+  ],
+  "common_hypotheses": [
+    "Config/Helm deployment lowered memory limit or raised concurrency past node capacity",
+    "Timeout threshold change caused premature cancellation of normal-duration jobs",
+    "Downstream queue backup is a symptom of worker pod restarts"
+  ],
+  "critic_checks": [
+    "Correlate config commit/rollout timestamp with onset of OOMKilled or timeout logs",
+    "Check resource metrics confirm saturation prior to restarts",
+    "Rule out sudden input volume spike if metrics show flat traffic"
+  ],
+  "validation_strategy": [
+    "Verify pod/worker restart count = 0 and memory utilization < 80% of limit",
+    "Confirm job completion latency returns within SLA bounds",
+    "Verify config checksum matches reviewed rollback/fix commit"
+  ],
+  "recommended_action_types": ["config", "infra"]
+}

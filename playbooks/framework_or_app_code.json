@@ -1,0 +1,27 @@
+{
+  "id": "framework_or_app_code",
+  "failure_domain": "FRAMEWORK_OR_APP_CODE_DEFECT",
+  "display_name": "Framework or Application Code Defect",
+  "description": "Unhandled exceptions (TypeError, KeyError, NullPointerException), serialization bugs, or dependency upgrade regressions in application code.",
+  "evidence_sources_to_check": [
+    "Application stack traces and exception logs (.log, .txt)",
+    "Code commit diffs and dependency lockfile changes (.diff, .patch)",
+    "Error-rate and latency metrics (.csv)"
+  ],
+  "common_hypotheses": [
+    "Recent code deploy introduced an unhandled edge case or null dereference",
+    "Framework/library version bump altered serialization or API behavior",
+    "Downstream service errors are symptoms of upstream exception responses"
+  ],
+  "critic_checks": [
+    "Match exact stack trace file/function/line against commit diff changes",
+    "Verify deployment timestamp precedes first stack trace occurrence",
+    "Rule out external infra outage if errors are deterministic per request payload"
+  ],
+  "validation_strategy": [
+    "Run unit/integration regression tests covering the failing stack-trace input",
+    "Verify canary deploy exhibits 0 unhandled exceptions over 15 minutes",
+    "Confirm p99 latency and 5xx error rate match pre-deploy baseline"
+  ],
+  "recommended_action_types": ["code", "config"]
+}

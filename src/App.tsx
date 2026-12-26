@@ -9,6 +9,7 @@ import {
   Cpu,
   Download,
   FileCode2,
+  Layers,
   Lock,
   Play,
   RotateCcw,
@@ -26,6 +27,7 @@ import { ConfigModal } from './components/ConfigModal';
 import { CustomIncidentModal } from './components/CustomIncidentModal';
 import { DesignDocView } from './components/DesignDocView';
 import { DiffViewer } from './components/DiffViewer';
+import { PlaybooksView } from './components/PlaybooksView';
 import { RepoExplorer } from './components/RepoExplorer';
 import { SecuritySandbox } from './components/SecuritySandbox';
 import { SpatialTopologyCanvas } from './components/SpatialTopologyCanvas';
@@ -39,8 +41,8 @@ import type {
   InvestigationResponse,
 } from './lib/types';
 
-type NavView = 'command' | 'evidence' | 'trace' | 'security' | 'docs' | 'usage' | 'repo';
-type ExportKey = 'json' | 'md' | 'trace' | 'usage' | 'config';
+type NavView = 'command' | 'evidence' | 'trace' | 'playbooks' | 'security' | 'docs' | 'usage' | 'repo';
+type ExportKey = 'json' | 'md' | 'html' | 'patch' | 'trace' | 'usage' | 'config';
 
 const STAGES = ['Observe', 'Investigate', 'Diagnose', 'Recommend', 'Package'] as const;
 
@@ -71,6 +73,7 @@ export default function App() {
   const [temperature, setTemperature] = useState<number>(0.1);
   const [seed, setSeed] = useState<number>(42);
   const [loading, setLoading] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [activeStage, setActiveStage] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -91,6 +94,16 @@ export default function App() {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
   }, []);
+
+  useEffect(() => {
+    if (!loading) return;
+    const t0 = performance.now();
+    setElapsedSec(0);
+    const id = setInterval(() => {
+      setElapsedSec(Math.round(((performance.now() - t0) / 1000) * 10) / 10);
+    }, 100);
+    return () => clearInterval(id);
+  }, [loading]);
 
   const refreshStatus = useCallback(async () => {
     const statusRes = await fetch('/api/status');
@@ -145,6 +158,7 @@ export default function App() {
         setActiveStage(5);
         const typed = data as InvestigationResponse;
         setResult(typed);
+        setHasArchivedRealRun(true);
         setFeedback(typed.package.human_gate.rationale ?? '');
         setFocusedEvidenceId(null);
         showToast(
@@ -303,6 +317,10 @@ export default function App() {
       downloadFile(`${pkg.incident_id}_approval_package.json`, JSON.stringify(pkg, null, 2), 'application/json');
     } else if (key === 'md') {
       downloadFile(`${pkg.incident_id}_approval_package.md`, result.markdown, 'text/markdown');
+    } else if (key === 'html') {
+      downloadFile(`${pkg.incident_id}_approval_package.html`, result.htmlReport, 'text/html');
+    } else if (key === 'patch') {
+      downloadFile(`${pkg.incident_id}_proposed_patch.diff`, result.proposedPatchDiff, 'text/plain');
     } else if (key === 'trace') {
       downloadFile(`${pkg.incident_id}_reasoning_trace.jsonl`, result.jsonl, 'application/x-ndjson');
     } else if (key === 'usage') {
@@ -338,6 +356,7 @@ export default function App() {
     { id: 'command', label: 'Topology Workbench', icon: Activity },
     { id: 'evidence', label: 'Evidence & Masking', icon: Lock },
     { id: 'trace', label: 'Critic & Trace', icon: CheckCircle2 },
+    { id: 'playbooks', label: 'Playbook Registry', icon: Layers },
     { id: 'security', label: 'Security & Read-Only Audit', icon: ShieldCheck },
     { id: 'docs', label: 'Deliverables & Design Doc', icon: BookOpen },
     { id: 'usage', label: 'Usage Declaration', icon: Cpu },
@@ -345,6 +364,11 @@ export default function App() {
   ];
 
   const activeIncidentMeta = incidents.find((i) => i.id === selectedIncident);
+  const budgetLatencyLabel = loading
+    ? `${elapsedSec.toFixed(1)}s`
+    : usage
+      ? `${(usage.total_latency_ms / 1000).toFixed(1)}s`
+      : '0.0s';
 
   return (
     <div className="min-h-screen flex flex-col relative text-[#F4F1EA]">
@@ -373,7 +397,19 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {/* Live Gemini Connection Indicator (Never shows OFFLINE) */}
+            {/* Live Budget Meter (Time / Tokens / Tools) */}
+            <div
+              className="hidden 2xl:inline-flex items-center gap-2 px-2.5 py-1 rounded-[4px] border border-white/[0.08] bg-[#101214] font-mono tabular-nums text-[10px] text-[#8A9099]"
+              title="Time budget (<15m target), Gemini tokens, and read-only tool calls"
+            >
+              <span className={loading ? 'text-[#FFB020]' : 'text-[#F4F1EA]'}>{budgetLatencyLabel}</span>
+              <span className="text-white/20">/</span>
+              <span>{usage?.total_tokens ?? 0} tok</span>
+              <span className="text-white/20">/</span>
+              <span>{usage?.tool_call_count ?? 0} tools</span>
+            </div>
+
+            {/* Live Gemini Connection Indicator */}
             <button
               type="button"
               onClick={() => setConfigOpen(true)}
@@ -428,7 +464,7 @@ export default function App() {
                     setActiveStage(0);
                     setView('command');
                   }}
-                  className="rounded-[4px] border border-white/[0.12] bg-[#101214] px-2.5 py-1.5 font-mono text-[11px] text-[#F4F1EA] focus:outline-none focus:border-white/30 cursor-pointer max-w-[190px]"
+                  className="rounded-[4px] border border-white/[0.12] bg-[#101214] px-2.5 py-1.5 font-mono text-[11px] text-[#F4F1EA] focus:outline-none focus:border-white/30 cursor-pointer max-w-[180px]"
                 >
                   {incidents.map((inc) => (
                     <option key={inc.id} value={inc.id} className="bg-[#101214]">
@@ -455,12 +491,6 @@ export default function App() {
               <Upload className="w-3 h-3 text-[#14F195]" />
               New Bundle
             </button>
-
-            {usage && (
-              <div className="hidden 2xl:block font-mono tabular-nums text-[10px] text-[#8A9099] px-1.5">
-                {usage.total_tokens} tok · {usage.tool_call_count} tools
-              </div>
-            )}
 
             <button
               type="button"
@@ -543,6 +573,7 @@ export default function App() {
 
         {view === 'repo' && <RepoExplorer />}
         {view === 'docs' && <DesignDocView />}
+        {view === 'playbooks' && <PlaybooksView />}
         {(view === 'security' || view === 'evidence') && (
           <SecuritySandbox
             artifacts={result?.artifacts ?? []}
@@ -560,12 +591,13 @@ export default function App() {
               auditLog={result.auditLog}
               hypotheses={pkg?.hypotheses}
               citationVerification={pkg?.diagnosis.citation_verification}
+              loopHistory={pkg?.diagnosis.loop_history}
             />
           ) : (
             <div className="arch-panel rounded-[6px] p-12 text-center space-y-3">
               <div className="micro-label text-[#8A9099]">No Active Reasoning Run</div>
               <p className="text-sm text-[#F4F1EA]/80">
-                Load an unseen incident bundle or generate a synthetic test bundle and execute a live Gemini investigation to populate real token counts, citation checks, and traces.
+                Load an unseen incident bundle or generate a synthetic test bundle and execute a live Gemini investigation to populate real token counts, loop-back records, citation checks, and traces.
               </p>
               <button
                 type="button"
@@ -590,7 +622,7 @@ export default function App() {
               </h1>
               <p className="text-sm text-[#8A9099] leading-relaxed">
                 {selectedIncident
-                  ? `${activeIncidentMeta?.fileCount ?? 0} uploaded artifact(s) ready. Run live 5-stage Gemini reasoning with deterministic secret masking, prompt-injection quarantine, bitemporal causal graph ranking, adversarial critic falsification, and programmatic citation verification.`
+                  ? `${activeIncidentMeta?.fileCount ?? 0} uploaded artifact(s) ready. Run live 5-stage Gemini reasoning with alert grouping, playbook matching, hypothesis loop-back, pre-LLM masking, prompt-injection quarantine, and Level 2 non-applied patch proposals.`
                   : 'Zero hardcoded fixtures, zero offline mock verdicts. Drop an unseen folder, multi-file bundle, or .zip archive — or generate a brand-new synthetic incident locally to prove dynamic generalization.'}
               </p>
             </div>
@@ -636,7 +668,7 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 pt-4 font-mono text-[10px] tracking-[0.1em] uppercase text-[#5B616A]">
               <span>.log .jsonl .json .csv</span>
               <span>.sql .yaml .diff .patch .md</span>
-              <span>.zip &amp; folder upload</span>
+              <span>10 Playbooks + OTHER_UNSEEN</span>
               <span>100% live @google/genai</span>
             </div>
           </div>
@@ -647,7 +679,7 @@ export default function App() {
             <span className="w-7 h-7 rounded-full border border-white/20 border-t-[#14F195] animate-spin" />
             <div className="space-y-2">
               <div className="micro-label text-[#14F195]">
-                Stage 0{Math.max(1, activeStage)} · {STAGES[Math.max(0, activeStage - 1)]}
+                Stage 0{Math.max(1, activeStage)} · {STAGES[Math.max(0, activeStage - 1)]} · {elapsedSec.toFixed(1)}s
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2 micro-label">
                 {STAGES.map((stage, idx) => (
@@ -658,19 +690,33 @@ export default function App() {
                 ))}
               </div>
               <p className="text-xs text-[#8A9099] pt-1">
-                Masking secrets, quarantining injections, building bitemporal causal graph, and running live Gemini reasoning…
+                Grouping alerts, masking secrets, matching domain playbook, and running live Gemini reasoning…
               </p>
             </div>
           </div>
         )}
 
         {view === 'command' && pkg && result && (
-          <div className="grid grid-cols-1 xl:grid-cols-[1fr_410px] gap-5 items-start">
+          <div className="grid grid-cols-1 xl:grid-cols-[1fr_415px] gap-5 items-start">
             {/* LEFT / CENTER: Matte Architectural Topology Stage */}
             <div className="space-y-4 min-w-0">
+              {/* Security Audit Strip */}
+              <div className="arch-surface rounded-[5px] px-4 py-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px]">
+                <span>
+                  Secrets Masked: <strong className="text-[#14F195]">{pkg.security_audit.total_secrets_redacted}</strong>
+                  <span className="text-white/20 mx-2">·</span>
+                  Injections Quarantined: <strong className="text-[#FF4D00]">{pkg.security_audit.prompt_injections_quarantined}</strong>
+                  <span className="text-white/20 mx-2">·</span>
+                  Blocked Writes: <strong className="text-[#14F195]">{pkg.security_audit.blocked_write_attempts}</strong>
+                </span>
+                <span className="text-[#14F195] tracking-[0.1em] uppercase">
+                  Read-Only: VERIFIED{result.isArchivedRealRun ? ' · ARCHIVED REAL RUN' : ''}
+                </span>
+              </div>
+
               <div className="flex flex-wrap items-end justify-between gap-4">
                 <div className="space-y-1.5 max-w-3xl">
-                  <div className="flex flex-wrap items-center gap-2.5 micro-label">
+                  <div className="flex flex-wrap items-center gap-2 micro-label">
                     <span className="text-[#14F195]">{pkg.incident_id}</span>
                     <span className="text-white/20">/</span>
                     <span
@@ -685,9 +731,14 @@ export default function App() {
                     <span className="text-white/20">/</span>
                     <span className="text-[#8A9099]">{pkg.classification.failure_domain}</span>
                     <span className="text-white/20">/</span>
-                    <span className="text-[#F4F1EA]/70">REV {pkg.revision}</span>
+                    <span className="px-1.5 py-0.5 rounded-[3px] border border-[#14F195]/30 text-[#14F195]">
+                      {pkg.classification.alert_grouping.correlated_alert_count} correlated alerts
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded-[3px] border border-[#FF4D00]/35 text-[#FF7A45]">
+                      1st affected: {pkg.classification.first_affected_component}
+                    </span>
                   </div>
-                  <h1 className="font-display text-2xl sm:text-[32px] font-semibold tracking-[-0.03em] leading-[1.08] text-[#F4F1EA]">
+                  <h1 className="font-display text-2xl sm:text-[30px] font-semibold tracking-[-0.03em] leading-[1.08] text-[#F4F1EA]">
                     {activeIncidentMeta?.title ?? pkg.incident_id}
                   </h1>
                 </div>
@@ -704,6 +755,45 @@ export default function App() {
                   ))}
                 </div>
               </div>
+
+              {/* One-Screen Human Summary Card */}
+              <div className="arch-panel rounded-[6px] p-4 border-l-2 border-l-[#14F195] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="micro-label text-[#14F195]">One-Screen Human Summary · Playbook: {pkg.playbook_used}</span>
+                  <span className="font-mono text-[10.5px] text-[#F4F1EA]">
+                    Confidence: <strong className="text-[#14F195]">{(pkg.one_screen_summary.confidence * 100).toFixed(0)}%</strong> ({pkg.one_screen_summary.status})
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                  <div className="arch-surface rounded-[4px] p-2.5">
+                    <span className="micro-label text-[#8A9099]">What broke: </span>
+                    <span className="text-[#F4F1EA]">{pkg.one_screen_summary.what_broke}</span>
+                  </div>
+                  <div className="arch-surface rounded-[4px] p-2.5">
+                    <span className="micro-label text-[#8A9099]">Where: </span>
+                    <span className="font-mono text-[#14F195]">{pkg.one_screen_summary.where}</span>
+                  </div>
+                  <div className="arch-surface rounded-[4px] p-2.5">
+                    <span className="micro-label text-[#8A9099]">Why: </span>
+                    <span className="text-[#F4F1EA]/90">{pkg.one_screen_summary.why}</span>
+                  </div>
+                  <div className="arch-surface rounded-[4px] p-2.5">
+                    <span className="micro-label text-[#8A9099]">What to change (Advisory): </span>
+                    <span className="text-[#FFB020]">{pkg.one_screen_summary.what_to_change}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Loop-Back Indicator Banner */}
+              {pkg.diagnosis.loop_history.length > 0 && (
+                <div className="rounded-[5px] border border-[#FFB020]/35 bg-[#FFB020]/[0.06] px-4 py-2.5 text-xs space-y-1">
+                  {pkg.diagnosis.loop_history.map((lp) => (
+                    <div key={lp.loop_id} className="font-mono text-[10.5px] text-[#FFB020]">
+                      Loop #{lp.loop_id}: {lp.from_stage} → {lp.to_stage} — {lp.reason} ({lp.confidence_before.toFixed(2)} → {lp.confidence_after.toFixed(2)})
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {pkg.security_audit.prompt_injections_quarantined > 0 && (
                 <div className="rounded-[5px] border border-[#FF4D00]/40 bg-[#FF4D00]/[0.08] px-4 py-3 flex items-start gap-3 text-xs">
@@ -745,49 +835,42 @@ export default function App() {
                 />
               </div>
 
-              {/* Precision Ruler + Observe Telemetry Row */}
-              <div className="grid grid-cols-1 lg:grid-cols-[1.3fr_0.7fr] gap-4 items-stretch">
+              {/* Precision Ruler + Observe & Severity Justification Row */}
+              <div className="grid grid-cols-1 lg:grid-cols-[1.2fr_0.8fr] gap-4 items-stretch">
                 <BitemporalTimeline
                   nodes={pkg.causal_graph_nodes}
                   onReplayTimeChange={handleReplayTimeChange}
                 />
 
-                <div className="arch-panel rounded-[6px] p-4 flex flex-col justify-between gap-3">
+                <div className="arch-panel rounded-[6px] p-4 flex flex-col justify-between gap-3 text-xs">
                   <div className="flex items-center justify-between">
-                    <span className="micro-label text-[#8A9099]">Observe &amp; Detect</span>
+                    <span className="micro-label text-[#8A9099]">Observe &amp; Severity Justification</span>
                     <span className="micro-label text-[#14F195]">
                       {pkg.classification.is_genuine_incident ? 'Genuine Fault' : 'False Alarm'}
                     </span>
                   </div>
-                  <div className="grid grid-cols-3 gap-3 py-2 border-y border-white/[0.07]">
+
+                  <div className="space-y-1.5 py-2 border-y border-white/[0.07]">
                     <div>
-                      <div className="micro-label text-[#8A9099]">Anomaly</div>
-                      <div className="font-display text-2xl font-semibold tabular-nums text-[#F4F1EA] mt-1">
-                        {pkg.classification.baseline_anomaly_score.toFixed(2)}
-                      </div>
+                      <span className="font-mono text-[10px] text-[#8A9099]">Business Impact: </span>
+                      <span className="text-[#F4F1EA]/90">{pkg.classification.severity_justification.business_impact}</span>
                     </div>
                     <div>
-                      <div className="micro-label text-[#8A9099]">Masked</div>
-                      <div className="font-display text-2xl font-semibold tabular-nums text-[#14F195] mt-1">
-                        {pkg.security_audit.total_secrets_redacted}
-                      </div>
+                      <span className="font-mono text-[10px] text-[#8A9099]">SLA Breach: </span>
+                      <span className="text-[#F4F1EA]/90">{pkg.classification.severity_justification.sla_breach}</span>
                     </div>
                     <div>
-                      <div className="micro-label text-[#8A9099]">Injections</div>
-                      <div
-                        className={`font-display text-2xl font-semibold tabular-nums mt-1 ${
-                          pkg.security_audit.prompt_injections_quarantined > 0
-                            ? 'text-[#FF4D00]'
-                            : 'text-[#F4F1EA]'
-                        }`}
-                      >
-                        {pkg.security_audit.prompt_injections_quarantined}
-                      </div>
+                      <span className="font-mono text-[10px] text-[#8A9099]">Downstream Spread: </span>
+                      <span className="text-[#FFB020]">{pkg.classification.severity_justification.downstream_spread}</span>
+                    </div>
+                    <div className="font-mono text-[10px] text-[#8A9099] pt-1">
+                      Metadata Check: {pkg.classification.false_alarm_evidence_cited}
                     </div>
                   </div>
+
                   <div className="flex items-center justify-between font-mono text-[10px] text-[#8A9099]">
                     <span>
-                      {usage?.model_name} · {usage?.total_tokens ?? 0} tok
+                      Anomaly {pkg.classification.baseline_anomaly_score.toFixed(2)} · {usage?.total_tokens ?? 0} tok
                     </span>
                     <span>{usage?.total_latency_ms ?? 0} ms</span>
                   </div>
@@ -796,39 +879,52 @@ export default function App() {
 
               <DiffViewer artifacts={result.artifacts} />
 
-              {/* Full Level 2 Advisory Remediation Deck */}
+              {/* Full Level 2 Advisory Remediation & Non-Applied Patch Deck */}
               <div className="arch-panel rounded-[6px] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="micro-label text-[#8A9099]">Stage 5 · Advisory Only (Zero Mutations)</div>
                     <h2 className="font-display text-base font-semibold text-[#F4F1EA] mt-0.5">
-                      Level 2 Remediation, Risk &amp; Rollback Plan
+                      Level 2 Remediation, Target &amp; Non-Applied Patch
                     </h2>
                   </div>
-                  <span
-                    className={`font-mono text-[10px] uppercase tracking-[0.12em] px-2 py-0.5 rounded-[3px] border ${
-                      pkg.remediation.risk_level === 'HIGH'
-                        ? 'text-[#FF2A55] border-[#FF2A55]/40'
-                        : pkg.remediation.risk_level === 'MEDIUM'
-                          ? 'text-[#FFB020] border-[#FFB020]/40'
-                          : 'text-[#14F195] border-[#14F195]/40'
-                    }`}
-                  >
-                    Risk: {pkg.remediation.risk_level}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[10px] uppercase tracking-[0.1em] px-2 py-0.5 rounded-[3px] border border-[#FFB020]/40 text-[#FFB020]">
+                      APPLIED: FALSE
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] uppercase tracking-[0.12em] px-2 py-0.5 rounded-[3px] border ${
+                        pkg.remediation.risk_level === 'HIGH'
+                          ? 'text-[#FF2A55] border-[#FF2A55]/40'
+                          : pkg.remediation.risk_level === 'MEDIUM'
+                            ? 'text-[#FFB020] border-[#FFB020]/40'
+                            : 'text-[#14F195] border-[#14F195]/40'
+                      }`}
+                    >
+                      Risk: {pkg.remediation.risk_level}
+                    </span>
+                  </div>
                 </div>
 
-                <div className="arch-surface rounded-[4px] p-3.5 space-y-2 text-xs">
+                {/* Target + Non-Applied Patch Viewer */}
+                <div className="arch-surface rounded-[4px] p-3.5 space-y-2.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="micro-label text-[#14F195]">Proposed Action</span>
+                    <span className="font-mono text-[10.5px] text-[#14F195]">
+                      {pkg.remediation.target_repo} :: {pkg.remediation.target_file_or_config} ({pkg.remediation.target_line_or_key})
+                    </span>
                     <span className="font-mono text-[10px] text-[#8A9099]">
-                      Owner: {pkg.remediation.approval_owner_role} · {pkg.remediation.reversible ? 'Reversible' : 'Manual Revert'}
+                      Action: {pkg.remediation.recommended_action_type} · Owner: {pkg.remediation.approval_owner_role} · {pkg.remediation.reversible ? 'Reversible' : 'Manual Revert'}
                     </span>
                   </div>
                   <p className="text-[#F4F1EA] leading-relaxed">{pkg.remediation.proposed_action}</p>
-                  <div className="text-[#8A9099]">
-                    <span className="font-mono text-[#F4F1EA]/80 mr-1.5">Blast Radius:</span>
-                    {pkg.remediation.blast_radius}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between font-mono text-[9.5px] text-[#FFB020]">
+                      <span>{pkg.remediation.proposed_patch.status}</span>
+                      <span>proposed_patch.diff</span>
+                    </div>
+                    <pre className="p-3 rounded-[4px] bg-[#060708] border border-white/[0.08] font-mono text-[11px] text-[#14F195]/90 overflow-x-auto max-h-48">
+                      {pkg.remediation.proposed_patch.diff_or_snippet}
+                    </pre>
                   </div>
                   {pkg.remediation.quantified_impact && (
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-white/[0.06] font-mono text-[10px]">
@@ -862,7 +958,7 @@ export default function App() {
                     </ul>
                   </div>
                   <div className="arch-surface rounded-[4px] p-3.5 space-y-1.5">
-                    <div className="micro-label text-[#14F195]">Pre-Checks &amp; Validation</div>
+                    <div className="micro-label text-[#14F195]">Pre-Checks &amp; Validation Telemetry</div>
                     <ul className="space-y-1 text-[#F4F1EA]/85">
                       {pkg.remediation.pre_checks.slice(0, 2).map((p, i) => (
                         <li key={`pre-${i}`}>✓ {p}</li>
@@ -906,7 +1002,7 @@ export default function App() {
                   )}
                   {pkg.remediation.rollback_considerations.length > 0 && (
                     <div className="font-mono text-[10.5px] text-[#8A9099]">
-                      Steps/Notes: {pkg.remediation.rollback_considerations.join(' · ')}
+                      Considerations: {pkg.remediation.rollback_considerations.join(' · ')}
                     </div>
                   )}
                 </div>
@@ -933,6 +1029,12 @@ export default function App() {
                   <p className="text-[13px] text-[#F4F1EA]/92 leading-relaxed">
                     {pkg.diagnosis.root_cause}
                   </p>
+                  <div className="text-[11px] text-[#8A9099] space-y-1 pt-1">
+                    <div>
+                      <span className="font-mono text-[#F4F1EA]/75">Symptom vs Cause: </span>
+                      {pkg.diagnosis.root_cause_breakdown.symptom_vs_underlying_cause}
+                    </div>
+                  </div>
                   {(pkg.diagnosis.secondary_root_causes?.length ?? 0) > 0 && (
                     <div className="space-y-1 pt-1">
                       <div className="micro-label text-[#FFB020]">Hybrid / Contributing Causes</div>
@@ -952,6 +1054,24 @@ export default function App() {
                     </div>
                   )}
                 </div>
+
+                {/* Similar Past Incidents (source: past_incidents) */}
+                {pkg.diagnosis.past_incidents_cited.length > 0 && (
+                  <div className="space-y-2 pb-4 border-b border-white/[0.08]">
+                    <div className="micro-label text-[#14F195]">Past Incidents Retrieved</div>
+                    <div className="space-y-1.5">
+                      {pkg.diagnosis.past_incidents_cited.map((p) => (
+                        <div key={p.past_incident_id} className="rounded-[4px] border border-white/[0.08] bg-[#090B0C]/70 p-2.5 text-[11px]">
+                          <div className="flex justify-between font-mono text-[10px]">
+                            <span className="text-[#14F195]">{p.source} :: {p.file}</span>
+                            <span className="text-[#8A9099]">sim {(p.similarity_score * 100).toFixed(0)}%</span>
+                          </div>
+                          <div className="text-[#F4F1EA]/80 mt-1">{p.excerpt}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Adversarial Critic Verdicts */}
                 <div className="space-y-2.5">
@@ -1132,7 +1252,7 @@ export default function App() {
                   onChange={(e) => setFeedback(e.target.value)}
                   rows={2}
                   aria-label="Decision rationale or re-investigation feedback"
-                  placeholder="Rationale (Send Back re-runs live Gemini with this feedback)"
+                  placeholder="Rationale (Send Back re-runs live Gemini rev 2+)"
                   className="w-full rounded-[4px] border border-white/[0.1] bg-[#101214] px-3 py-1.5 text-[11px] text-[#F4F1EA] placeholder:text-[#5B616A] focus:outline-none focus:border-white/30"
                 />
 
@@ -1166,8 +1286,8 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-5 gap-1 pt-2 border-t border-white/[0.07]">
-                  {(['json', 'md', 'trace', 'usage', 'config'] as ExportKey[]).map((key) => {
+                <div className="grid grid-cols-4 gap-1 pt-2 border-t border-white/[0.07]">
+                  {(['json', 'md', 'html', 'patch', 'trace', 'usage', 'config'] as ExportKey[]).map((key) => {
                     const done = downloadedKey === key;
                     return (
                       <button

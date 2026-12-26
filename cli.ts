@@ -9,6 +9,7 @@ import {
   computeSha256,
   CONFIRM_CONFIDENCE_THRESHOLD,
   countErrorLines,
+  DEFAULT_MAX_OUTPUT_TOKENS,
   getPromptHashes,
   inferArtifactType,
   maskSecrets,
@@ -18,23 +19,28 @@ import {
   Pass2OutputSchema,
   prefilterLargeArtifact,
   PROMPT_VERSION,
+  renderHtmlDossier,
   renderMarkdownDossier,
   renderModelConfigMarkdown,
+  renderProposedPatchDiff,
   repairJsonPayload,
+  retrieveSimilarPastIncidents,
   sanitizeAndQuarantine,
   SECURITY_PREAMBLE,
   SUPPORTED_GEMINI_MODELS,
   verifyAndRepairCitations,
 } from './src/lib/dagnosisEngine.ts';
+import { loadPlaybooks, selectPlaybookForDomain } from './src/lib/playbookRegistry.ts';
 import type { ApprovalPackage, EvidenceArtifact, Hypothesis, RemediationStep, TraceEntry, UsageDeclaration } from './src/lib/types.ts';
 
 function parseArgs(argv: string[]) {
   const args: Record<string, string> = {};
-  for (let i = 0; i < argv.length; i++) {
-    const k = argv[i];
+  const normalized = argv[0] === 'run' ? argv.slice(1) : argv;
+  for (let i = 0; i < normalized.length; i++) {
+    const k = normalized[i];
     if (k.startsWith('--')) {
       const key = k.slice(2);
-      const val = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : 'true';
+      const val = normalized[i + 1] && !normalized[i + 1].startsWith('--') ? normalized[++i] : 'true';
       args[key] = val;
     }
   }
@@ -90,7 +96,7 @@ async function main() {
   const temperature = Number(args.temperature ?? process.env.DAGNOSIS_TEMPERATURE ?? 0.1);
 
   if (!bundleArg || args.help) {
-    console.log('Usage: npm run cli -- --bundle <dir|zip> [--out outputs] [--model gemini-3-flash-preview] [--seed 42]');
+    console.log('Usage: dagnosis run --bundle <dir|zip> [--out outputs] [--model gemini-3-flash-preview] [--seed 42]');
     process.exit(bundleArg ? 0 : 1);
   }
 
@@ -159,15 +165,18 @@ async function main() {
   });
 
   const scaffold = buildPreLlmScaffold({ meta, dagDef, artifacts });
+  const playbooks = loadPlaybooks();
+  const pastMatches = retrieveSimilarPastIncidents(artifacts, []);
   const ai = new GoogleGenAI({ apiKey });
 
   const p1Resp = await ai.models.generateContent({
     model: modelName,
-    contents: `INCIDENT "${incidentId}"\nGRAPH: ${JSON.stringify({ nodes: scaffold.nodes, edges: scaffold.edges })}\nEVIDENCE:\n${quarantinedBlocks.join('\n\n')}`,
+    contents: `INCIDENT "${incidentId}"\nFIRST_AFFECTED=${scaffold.firstAffectedComponent}\nALERT_GROUPING=${JSON.stringify(scaffold.alertGrouping)}\nGRAPH=${JSON.stringify({ nodes: scaffold.nodes, edges: scaffold.edges })}\nEVIDENCE:\n${quarantinedBlocks.join('\n\n')}`,
     config: {
-      systemInstruction: `${SECURITY_PREAMBLE}\nClassify severity, domain, and 3+ competing hypotheses.`,
+      systemInstruction: `${SECURITY_PREAMBLE}\nClassify severity with business_impact/sla_breach/downstream_spread justification, domain, first_affected_component, and 3+ competing hypotheses.`,
       temperature,
       seed,
+      maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -175,7 +184,20 @@ async function main() {
           severity: { type: Type.STRING, enum: ['P0', 'P1', 'P2', 'P3', 'NONE'] },
           failure_domain: { type: Type.STRING },
           is_genuine_incident: { type: Type.BOOLEAN },
+          first_affected_component: { type: Type.STRING },
+          severity_justification: {
+            type: Type.OBJECT,
+            properties: {
+              business_impact: { type: Type.STRING },
+              sla_breach: { type: Type.STRING },
+              downstream_spread: { type: Type.STRING },
+              downstream_affected_count: { type: Type.INTEGER },
+              summary: { type: Type.STRING },
+            },
+            required: ['business_impact', 'sla_breach', 'downstream_spread', 'downstream_affected_count', 'summary'],
+          },
           false_alarm_reason: { type: Type.STRING },
+          false_alarm_evidence_cited: { type: Type.STRING },
           baseline_anomaly_score: { type: Type.NUMBER },
           triage_summary: { type: Type.STRING },
           hypotheses: {
@@ -194,19 +216,21 @@ async function main() {
             },
           },
         },
-        required: ['severity', 'failure_domain', 'is_genuine_incident', 'false_alarm_reason', 'baseline_anomaly_score', 'triage_summary', 'hypotheses'],
+        required: ['severity', 'failure_domain', 'is_genuine_incident', 'first_affected_component', 'severity_justification', 'false_alarm_reason', 'baseline_anomaly_score', 'triage_summary', 'hypotheses'],
       },
     },
   });
   const p1 = Pass1OutputSchema.parse(JSON.parse(repairJsonPayload(p1Resp.text ?? '')));
+  const activePlaybook = selectPlaybookForDomain(p1.failure_domain, playbooks);
 
   const p2Resp = await ai.models.generateContent({
     model: modelName,
-    contents: `PASS 1: ${JSON.stringify(p1)}\nMISSING: ${JSON.stringify(scaffold.missingEvidence)}\nLINES:\n${artifacts.map((a) => `[${a.evidence_id} :: ${a.source_path}]\n${a.numbered_masked_lines.slice(0, 1800)}`).join('\n\n')}`,
+    contents: `PASS 1: ${JSON.stringify(p1)}\nPLAYBOOK: ${JSON.stringify(activePlaybook)}\nMISSING: ${JSON.stringify(scaffold.missingEvidence)}\nLINES:\n${artifacts.map((a) => `[${a.evidence_id} :: ${a.source_path}]\n${a.numbered_masked_lines.slice(0, 1800)}`).join('\n\n')}`,
     config: {
-      systemInstruction: `${SECURITY_PREAMBLE}\nRun adversarial critic, cite exact evidence_id/source_path/line_number/timestamp/line_excerpt, enforce ${CONFIRM_CONFIDENCE_THRESHOLD} confirmation bar, and emit Level 2 remediation.`,
+      systemInstruction: `${SECURITY_PREAMBLE}\nRun adversarial critic, populate root_cause_breakdown, cite exact evidence_id/source_path/line_number/timestamp/line_excerpt, enforce ${CONFIRM_CONFIDENCE_THRESHOLD} confirmation bar, and emit Level 2 remediation with proposed_patch_diff (NOT APPLIED).`,
       temperature,
       seed,
+      maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
       responseMimeType: 'application/json',
     },
   });
@@ -242,16 +266,29 @@ async function main() {
   }));
 
   const pkg: ApprovalPackage = {
-    schema_version: '2.2.0',
+    schema_version: '2.3.0',
     incident_id: incidentId,
     revision: 1,
     generated_at: new Date().toISOString(),
     analysis_mode: 'GEMINI_LIVE_STRUCTURED',
+    playbook_used: activePlaybook ? `${activePlaybook.id} (${activePlaybook.source_file})` : 'other_unseen',
+    one_screen_summary: {
+      what_broke: p2.root_cause_breakdown.what_went_wrong,
+      where: p2.root_cause_breakdown.where,
+      why: p2.root_cause_breakdown.why,
+      what_to_change: `${p2.recommended_action_type}: ${p2.proposed_action}`,
+      confidence: ver.confidence,
+      status: ver.status,
+    },
     classification: {
       is_genuine_incident: p1.is_genuine_incident,
       severity: p1.severity,
       failure_domain: p1.failure_domain,
+      first_affected_component: p1.first_affected_component || scaffold.firstAffectedComponent,
+      alert_grouping: scaffold.alertGrouping,
+      severity_justification: p1.severity_justification,
       false_alarm_reason: p1.false_alarm_reason || null,
+      false_alarm_evidence_cited: p1.false_alarm_evidence_cited,
       maintenance_window_active: Boolean(meta.maintenance_window_active),
       suppression_matched: Boolean(meta.suppression_matched),
       baseline_anomaly_score: p1.baseline_anomaly_score,
@@ -260,14 +297,19 @@ async function main() {
     diagnosis: {
       status: ver.status,
       root_cause: p2.root_cause,
+      root_cause_breakdown: p2.root_cause_breakdown,
       secondary_root_causes: p2.secondary_root_causes,
       confidence: ver.confidence,
       confidence_calibration_notes: p2.confidence_calibration_notes,
+      upstream_dependencies: scaffold.upstreamDependencies,
+      downstream_dependencies: scaffold.downstreamDependencies,
       causal_chain: scaffold.causalChain,
       supporting_evidence: ver.verifiedCitations,
+      past_incidents_cited: pastMatches,
       decoy_symptoms_eliminated: p2.decoy_symptoms_eliminated,
       missing_evidence: ver.missingEvidence,
       citation_verification: ver.report,
+      loop_history: [],
     },
     hypotheses,
     causal_graph_nodes: scaffold.nodes,
@@ -275,11 +317,22 @@ async function main() {
     remediation: {
       summary: p2.remediation_summary,
       proposed_action: p2.proposed_action,
+      target_repo: p2.target_repo,
+      target_file_or_config: p2.target_file_or_config,
+      target_line_or_key: p2.target_line_or_key,
+      recommended_action_type: p2.recommended_action_type,
+      proposed_patch: {
+        target_file: p2.target_file_or_config,
+        diff_or_snippet: maskSecrets(p2.proposed_patch_diff).masked,
+        applied: false,
+        status: 'PROPOSED — NOT APPLIED',
+      },
       approval_owner_role: p2.approval_owner_role,
       reversible: p2.reversible,
       risk_level: p2.risk_level,
       risks: p2.risks,
       blast_radius: p2.blast_radius,
+      impacted_components: p2.impacted_components,
       quantified_impact: p2.quantified_impact,
       pre_checks: p2.pre_checks,
       steps,
@@ -287,7 +340,7 @@ async function main() {
       rollback_plan: p2.rollback_plan,
       rollback_triggers: p2.rollback_triggers,
       rollback_considerations: p2.rollback_considerations,
-      read_only_guarantee: 'Advisory only — zero write, update, delete, or shell calls executed against any system.',
+      read_only_guarantee: 'Advisory only — zero write, update, delete, restart, or shell calls executed against any system.',
     },
     security_audit: scaffold.securityAudit,
     human_gate: {
@@ -310,6 +363,8 @@ async function main() {
     temperature,
     top_p: 0.95,
     seed,
+    max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+    retry_policy: `2 attempts/model; 404/429 failover across ${SUPPORTED_GEMINI_MODELS.join(' -> ')}`,
     prompt_version: PROMPT_VERSION,
     prompt_hashes: getPromptHashes(),
     input_tokens: inTok,
@@ -317,6 +372,7 @@ async function main() {
     total_tokens: inTok + outTok,
     llm_call_count: 2,
     tool_call_count: artifacts.length + 2,
+    loop_count: 0,
     external_services: ['@google/genai (CLI 2-pass)'],
     total_latency_ms: Math.round((performance.now() - started) * 100) / 100,
     timestamp: new Date().toISOString(),
@@ -341,6 +397,8 @@ async function main() {
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, 'approval_package.json'), JSON.stringify(pkg, null, 2), 'utf8');
   fs.writeFileSync(path.join(outDir, 'approval_package.md'), renderMarkdownDossier(pkg, usage), 'utf8');
+  fs.writeFileSync(path.join(outDir, 'approval_package.html'), renderHtmlDossier(pkg, usage), 'utf8');
+  fs.writeFileSync(path.join(outDir, 'proposed_patch.diff'), renderProposedPatchDiff(pkg), 'utf8');
   fs.writeFileSync(path.join(outDir, 'reasoning_trace.jsonl'), trace.map((t) => JSON.stringify(t)).join('\n'), 'utf8');
   fs.writeFileSync(path.join(outDir, 'usage_declaration.json'), JSON.stringify(usage, null, 2), 'utf8');
   fs.writeFileSync(path.join(outDir, 'MODEL_CONFIG.md'), renderModelConfigMarkdown(usage), 'utf8');

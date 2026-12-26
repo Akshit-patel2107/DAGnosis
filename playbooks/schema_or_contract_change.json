@@ -1,0 +1,27 @@
+{
+  "id": "schema_or_contract_change",
+  "failure_domain": "SCHEMA_OR_CONTRACT_CHANGE",
+  "display_name": "Schema or Data-Contract Break",
+  "description": "Breaking column renames, dropped fields, type widening/narrowing, or protobuf/Avro/JSON contract mismatches.",
+  "evidence_sources_to_check": [
+    "Schema contract JSON/SQL/YAML diffs (.diff, .sql, .json)",
+    "Warehouse/loader schema mismatch logs (Unrecognized name, missing column)",
+    "Downstream dbt/SQL model logs and BI dashboard error tickets"
+  ],
+  "common_hypotheses": [
+    "Upstream producer deployed a breaking column rename, removal, or type change without a compatibility shim",
+    "Downstream consumer SQL model still references the deprecated column name",
+    "BI dashboard alert is a downstream decoy triggered by empty/failed warehouse table refresh"
+  ],
+  "critic_checks": [
+    "Confirm the schema diff commit timestamp precedes downstream parser/SQL errors",
+    "Verify the exact missing/mismatched field name appears in both the diff and error logs",
+    "Ensure downstream BI failure is classified as cascading symptom/decoy rather than root cause"
+  ],
+  "validation_strategy": [
+    "Run schema validation / dry-run query confirming all expected columns and types resolve",
+    "Verify downstream consumer ingestion error rate drops to 0.00%",
+    "Confirm fresh partition availability in target warehouse table"
+  ],
+  "recommended_action_types": ["code", "config", "data_correction"]
+}

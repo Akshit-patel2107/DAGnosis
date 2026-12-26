@@ -1,0 +1,27 @@
+{
+  "id": "sql_or_transform",
+  "failure_domain": "SQL_OR_TRANSFORM",
+  "display_name": "SQL or Transformation Error",
+  "description": "Division by zero, removed NULLIF/SAFE_DIVIDE guards, invalid casts, join fan-out, or window function regressions.",
+  "evidence_sources_to_check": [
+    "SQL model files and unified diffs (.sql, .diff, .patch)",
+    "Warehouse/dbt execution logs showing SQL runtime errors",
+    "Row count / null metrics from upstream source tables (.csv)"
+  ],
+  "common_hypotheses": [
+    "Recent SQL transform commit removed a defensive NULLIF or SAFE_DIVIDE guard",
+    "Source data boundary condition (zero denominator or malformed string) triggered uncaught SQL exception",
+    "Downstream reporting view error is a cascading failure from the failed dbt/SQL materialization"
+  ],
+  "critic_checks": [
+    "Compare removed defensive SQL functions against failing SQL error message",
+    "Verify source partition actually contains edge-case values (0 or NULL) at event_time",
+    "Rule out underlying warehouse outage if only one transform query failed"
+  ],
+  "validation_strategy": [
+    "Execute dbt test / SQL dry-run against failing partition with zero division/cast errors",
+    "Verify output row count > 0 and null ratio within expected bounds",
+    "Confirm downstream dependent models materialize cleanly"
+  ],
+  "recommended_action_types": ["code", "data_correction"]
+}

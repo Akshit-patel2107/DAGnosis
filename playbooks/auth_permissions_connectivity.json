@@ -1,0 +1,27 @@
+{
+  "id": "auth_permissions_connectivity",
+  "failure_domain": "AUTH_PERMISSIONS_CONNECTIVITY",
+  "display_name": "Auth, IAM Permissions & Connectivity",
+  "description": "IAM role revocations/downgrades, expired service-account tokens, VPC firewall/egress blocks, or TLS/DNS failures.",
+  "evidence_sources_to_check": [
+    "IAM policy diffs, Terraform bindings, and auth configs (.diff, .yaml, .json)",
+    "401/403 PERMISSION_DENIED or connection-refused logs (.log)",
+    "Cloud IAM audit logs (if missing, log in missing_evidence)"
+  ],
+  "common_hypotheses": [
+    "IAM role binding was downgraded or revoked (e.g., dataViewer -> metadataViewer)",
+    "Network policy / firewall / secret rotation broke service-to-service authentication",
+    "Missing IAM audit log requires INSUFFICIENT_EVIDENCE abstention rather than guessing principal"
+  ],
+  "critic_checks": [
+    "Confirm 403/401 errors began strictly after IAM policy change timestamp",
+    "Verify exact service account or table permission referenced in logs (while masking secrets/IDs)",
+    "Enforce INSUFFICIENT_EVIDENCE if IAM audit logs are absent and diff does not prove change"
+  ],
+  "validation_strategy": [
+    "Run read-only IAM policy troubleshooter / dry-run check confirming required role binding",
+    "Verify HTTP 401/403 error count drops to 0 across affected worker logs",
+    "Confirm successful read handshake on target resource"
+  ],
+  "recommended_action_types": ["permission", "config", "escalate"]
+}

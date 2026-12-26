@@ -23,6 +23,9 @@ DAGnosis is a 100% live, read-only, zero-trust incident intelligence workbench a
 
 ## System Architecture
 
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```mermaid
 flowchart LR
   A["Unseen Bundle<br/>(Files / Folder / .zip)"] --> B["Read-Only Gateway<br/>(Path Confinement + SHA-256)"]
@@ -34,6 +37,9 @@ flowchart LR
   F --> G["Programmatic Citation Verifier<br/>(0.72 Bar + Auto-Repair +<br/>INSUFFICIENT_EVIDENCE Gate)"]
   G --> H["Human Approval Interlock<br/>(APPROVED / REJECTED / SEND_BACK)"]
   H --> I["4 Audit Deliverables<br/>(JSON · MD · Trace JSONL · Usage)"]
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```
 
 ---
@@ -61,27 +67,42 @@ flowchart LR
 
 ### Option A — Full Web Workbench (Node.js 20+ · Express · React · Vite)
 
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```bash
 cp .env.example .env
 # Add your GEMINI_API_KEY to .env (or enter it at runtime via the UI Config drawer)
 
 npm install
 npm run dev
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```
 
 Open **`http://localhost:3000`**.
 
 #### Production Build & Verification Commands
 
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```bash
 npm run lint     # TypeScript type-check (tsc --noEmit)
 npm test         # Run unit test suite (node --test src/lib/dagnosisEngine.test.ts)
 npm run build    # Build production bundle into dist/
 NODE_ENV=production npm start
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```
 
 ### Option B — Python Companion CLI & Streamlit Runner (`dagnosis/`)
 
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```bash
 cd dagnosis
 pip install -r requirements.txt
@@ -92,6 +113,9 @@ streamlit run app.py
 
 # CLI execution on any unseen incident folder
 python agent.py --incident /path/to/unseen_incident_bundle
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```
 
 ---
@@ -135,16 +159,21 @@ See [`MODEL_CONFIG.md`](MODEL_CONFIG.md) for complete prompt hashes, schema vali
 
 Every completed live investigation emits downloadable, audit-ready artifacts:
 
-1. **`approval_package.json`** — Complete schema-validated Level 2 package (classification, diagnosis, citation verification report, competing hypotheses, bitemporal causal graph, remediation with risks/pre-checks/validation/rollback, security audit, and human gate state).
-2. **`approval_package.md`** — Human-readable incident dossier with causal chain table, verified citations, Missing Evidence Ledger, and remediation steps.
-3. **`reasoning_trace.jsonl`** — Line-delimited audit log of every stage (`OBSERVE_AND_MASK`, `CAUSAL_GRAPH_BUILD`, `GEMINI_STAGE_1_2_HYPOTHESIZE`, `GEMINI_STAGE_3_5_CRITIC_REMEDIATE`, `CITATION_VERIFIER_AND_HUMAN_GATE`), tool calls, sanitized queries, retrieved evidence IDs, and confidence deltas.
-4. **`usage_declaration.json`** — Exact model ID, `temperature`, `top_p`, `seed`, `prompt_version`, 16-char SHA-256 prompt hashes, `input_tokens`, `output_tokens`, `total_tokens`, `llm_call_count`, `tool_call_count`, external services, and latency.
-5. **`approval_audit.jsonl`** — Append-only immutable ledger of human gate decisions (`PENDING -> APPROVED / REJECTED / SEND_BACK`).
+1. **`approval_package.json`** — Complete schema-validated Level 2 package (one-screen summary, alert grouping, first affected component, severity justification, root cause breakdown, citation verification report, loop history, past incidents cited, bitemporal causal graph, remediation with target & non-applied patch, security audit, and human gate state).
+2. **`approval_package.md`** — Human-readable incident dossier leading with the **One-Screen Human Summary**.
+3. **`approval_package.html`** — Standalone XSS-escaped HTML approval report.
+4. **`proposed_patch.diff`** — Minimal unified diff or config snippet stamped `APPLIED: FALSE` / `PROPOSED — NOT APPLIED`.
+5. **`reasoning_trace.jsonl`** — Line-delimited audit log of every stage, tool call, evidence ID, hypothesis loop-back (`loop_id`, `from_stage`, `to_stage`), critic verdict, and confidence delta.
+6. **`usage_declaration.json`** — Exact model ID, `temperature`, `top_p`, `seed`, `max_tokens`, `retry_policy`, `prompt_version`, 16-char SHA-256 prompt hashes, `input_tokens`, `output_tokens`, `total_tokens`, `llm_call_count`, `tool_call_count`, `loop_count`, external services, and latency.
+7. **`approval_audit.jsonl`** — Append-only immutable ledger of human gate decisions (`PENDING -> APPROVED / REJECTED / SEND_BACK`).
 
 ---
 
 ## Repository Structure
 
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```text
 DAGnosis/
 ├── server.ts                        # Express server, read-only gateway, live Gemini 2-pass orchestrator
@@ -191,6 +220,9 @@ DAGnosis/
     ├── requirements.txt
     ├── README.md
     └── docs/design_document.md
+# Or run Node CLI mode directly:
+npx tsx cli.ts run --bundle /path/to/bundle --out outputs
+npm run cli -- run --bundle /path/to/bundle --out outputs
 ```
 
 ---

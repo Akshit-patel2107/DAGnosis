@@ -1,0 +1,27 @@
+{
+  "id": "gcp_degradation_or_misconfig",
+  "failure_domain": "GCP_DEGRADATION_OR_MISCONFIG",
+  "display_name": "GCP Service Degradation or Misconfiguration",
+  "description": "BigQuery slot exhaustion, Pub/Sub dead-letter backlog, GCS/Cloud Run regional latency, or Terraform GCP resource misconfiguration.",
+  "evidence_sources_to_check": [
+    "Cloud Logging / GCP service status logs (.log, .json)",
+    "Terraform / IaC diffs and GCP quota configs (.diff, .yaml, .json)",
+    "Quota utilization, slot contention, and latency metrics (.csv)"
+  ],
+  "common_hypotheses": [
+    "Terraform/IaC change altered GCP concurrency, slot cap, or service account tier",
+    "Regional GCP managed service degradation elevated 503/DEADLINE_EXCEEDED rates",
+    "Downstream microservice timeouts are symptoms of GCP storage/query throttling"
+  ],
+  "critic_checks": [
+    "Check whether IaC change preceded GCP quota/503 errors or if external GCP status explains spike",
+    "Verify quota utilization metrics hit >= 95% at event_time",
+    "Check for missing GCP audit or quota telemetry before claiming confirmed root cause"
+  ],
+  "validation_strategy": [
+    "Verify GCP API 5xx/429 rate < 0.1% and slot/quota utilization < 75%",
+    "Confirm Cloud Run / Dataflow p95 latency returns to baseline",
+    "Validate dead-letter queue drain completes without new errors"
+  ],
+  "recommended_action_types": ["infra", "config", "wait"]
+}

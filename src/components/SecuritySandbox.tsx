@@ -67,10 +67,10 @@ export function SecuritySandbox({ artifacts, incidentId, pkg, usage }: SecurityS
 
   const complianceItems = [
     {
-      label: 'Read-Only Code Proof',
-      passed: codeAudit?.passed ?? true,
+      label: 'Read-Only Enforcement & Blocked Writes',
+      passed: (codeAudit?.passed ?? true) && (pkg?.security_audit.blocked_write_attempts ?? 0) === 0,
       detail: codeAudit
-        ? `Scanned ${codeAudit.scannedFiles} gateway/engine files: ${codeAudit.forbiddenTargetMutations.length} target mutation calls`
+        ? `Scanned ${codeAudit.scannedFiles} files · blocked_write_attempts: ${pkg?.security_audit.blocked_write_attempts ?? codeAudit.blockedWriteAttempts}`
         : 'Scanning read-only gateway...',
     },
     {
@@ -165,6 +165,17 @@ export function SecuritySandbox({ artifacts, incidentId, pkg, usage }: SecurityS
               <p className="font-mono text-[10.5px] text-[#8A9099] leading-relaxed">{item.detail}</p>
             </div>
           ))}
+        </div>
+
+        <div className="arch-surface rounded-[4px] px-4 py-2.5 font-mono text-[11px] flex flex-wrap items-center justify-between gap-3">
+          <span>
+            Secrets Masked: <strong className="text-[#14F195]">{pkg?.security_audit.total_secrets_redacted ?? totalMasked}</strong>
+            <span className="text-white/20 mx-2">·</span>
+            Injections Quarantined: <strong className="text-[#FF4D00]">{pkg?.security_audit.prompt_injections_quarantined ?? totalQuarantined}</strong>
+            <span className="text-white/20 mx-2">·</span>
+            Blocked Writes: <strong className="text-[#14F195]">{pkg?.security_audit.blocked_write_attempts ?? codeAudit?.blockedWriteAttempts ?? 0}</strong>
+          </span>
+          <span className="text-[#14F195] uppercase tracking-[0.1em]">Read-Only: VERIFIED</span>
         </div>
       </div>
 

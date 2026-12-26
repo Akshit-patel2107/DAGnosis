@@ -1,8 +1,11 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "0.0.0",
+  "version": "2.0.0",
   "type": "module",
+  "bin": {
+    "dagnosis": "./cli.ts"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "cli": "tsx cli.ts",

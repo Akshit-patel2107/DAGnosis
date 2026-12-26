@@ -1,0 +1,27 @@
+{
+  "id": "data_quality_source",
+  "failure_domain": "DATA_QUALITY_SOURCE_CONDITION",
+  "display_name": "Data-Quality or Source Condition Anomaly",
+  "description": "Unexpected null spikes, duplicate keys, stale upstream feeds, schema-valid corrupt values, or volume drops from external sources.",
+  "evidence_sources_to_check": [
+    "Data-quality check logs and anomaly alerts (.log, .json)",
+    "Source metric time series showing null_rate, row_count, duplicate_rate (.csv)",
+    "Pipeline validation config diffs (.diff, .yaml)"
+  ],
+  "common_hypotheses": [
+    "External/upstream source feed emitted malformed nulls, duplicates, or zero-row partition",
+    "Validation threshold or drop_null filter was disabled in pipeline config",
+    "Downstream metric drift alert is a valid propagation of corrupted source data"
+  ],
+  "critic_checks": [
+    "Distinguish true source-feed anomaly from a disabled validation rule in local config",
+    "Confirm null/duplicate spike starts at source ingestion node before downstream transforms",
+    "Ensure remediation protects downstream tables without silent data loss"
+  ],
+  "validation_strategy": [
+    "Run dbt / Great Expectations data-quality assertions (not_null, unique, volume bounds)",
+    "Verify null_rate < 0.5% and duplicate_key_count = 0 on staging partition",
+    "Confirm downstream aggregate KPIs match expected range"
+  ],
+  "recommended_action_types": ["data_correction", "config", "escalate"]
+}

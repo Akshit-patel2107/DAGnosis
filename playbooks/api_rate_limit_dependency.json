@@ -1,0 +1,27 @@
+{
+  "id": "api_rate_limit_dependency",
+  "failure_domain": "API_RATE_LIMIT_DEPENDENCY",
+  "display_name": "API Rate Limit & Dependency Saturation",
+  "description": "HTTP 429 RESOURCE_EXHAUSTED, retry storms without exponential backoff, or upstream third-party API dependency throttling.",
+  "evidence_sources_to_check": [
+    "Client and gateway HTTP error logs showing 429/503/RESOURCE_EXHAUSTED",
+    "Retry/concurrency config diffs (.diff, .yaml, .json)",
+    "Request rate and quota utilization metrics (.csv)"
+  ],
+  "common_hypotheses": [
+    "Concurrency increase or tight retry loop amplified load into a 429 retry storm",
+    "Upstream API dependency lowered quota or experienced degradation",
+    "Downstream webhook/UI failures are cascading symptoms of upstream throttling"
+  ],
+  "critic_checks": [
+    "Separate external dependency throttling from self-inflicted client retry amplification",
+    "Verify 429 timestamps precede downstream 503/timeout alerts",
+    "Check whether quota metrics confirm ceiling saturation"
+  ],
+  "validation_strategy": [
+    "Verify HTTP 429 rate = 0% and retry queue depth drains monotonically",
+    "Confirm request rate remains below 70% of upstream quota ceiling",
+    "Validate downstream API p95 latency stabilizes"
+  ],
+  "recommended_action_types": ["config", "code", "wait"]
+}

@@ -4,6 +4,7 @@ import type {
   AuditLogEntry,
   CitationVerificationReport,
   Hypothesis,
+  HypothesisLoopRecord,
   TraceEntry,
   UsageDeclaration,
 } from '../lib/types';
@@ -15,6 +16,7 @@ interface TraceUsageViewProps {
   auditLog: AuditLogEntry[];
   hypotheses?: Hypothesis[];
   citationVerification?: CitationVerificationReport;
+  loopHistory?: HypothesisLoopRecord[];
 }
 
 function triggerDownload(filename: string, content: string, mime: string) {
@@ -34,6 +36,7 @@ export function TraceUsageView({
   auditLog,
   hypotheses = [],
   citationVerification,
+  loopHistory = [],
 }: TraceUsageViewProps) {
   return (
     <div className="space-y-6 module-enter">
@@ -85,11 +88,11 @@ export function TraceUsageView({
             <div className="text-[11px] text-[#8A9099] mt-1">{usage.analysis_mode}</div>
           </div>
           <div className="p-5">
-            <div className="micro-label text-[#8A9099]">Temp / Top-P / Seed</div>
+            <div className="micro-label text-[#8A9099]">Temp / Top-P / Seed / MaxTok</div>
             <div className="mt-2 font-mono tabular-nums text-sm font-semibold text-[#F4F1EA]">
-              {usage.temperature} · {usage.top_p} · {usage.seed}
+              {usage.temperature} · {usage.top_p} · {usage.seed} · {usage.max_tokens}
             </div>
-            <div className="text-[11px] text-[#8A9099] mt-1">Prompt v{usage.prompt_version}</div>
+            <div className="text-[11px] text-[#8A9099] mt-1">Prompt v{usage.prompt_version} · {usage.loop_count} loop(s)</div>
           </div>
           <div className="p-5">
             <div className="micro-label text-[#8A9099]">Tokens (In / Out)</div>
@@ -117,6 +120,31 @@ export function TraceUsageView({
           ))}
         </div>
       </div>
+
+      {/* Hypothesis Loop-Back History */}
+      {loopHistory.length > 0 && (
+        <div className="arch-panel rounded-[6px] p-5 space-y-3">
+          <div className="micro-label text-[#FFB020]">Hypothesis Loop-Back (Diagnosis → Investigation)</div>
+          <div className="space-y-2">
+            {loopHistory.map((lp) => (
+              <div key={lp.loop_id} className="arch-surface rounded-[4px] p-3.5 text-xs flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="font-mono text-[11px] font-semibold text-[#FFB020]">
+                    Loop #{lp.loop_id}: {lp.from_stage} → {lp.to_stage}
+                  </div>
+                  <div className="text-[#F4F1EA]/85 mt-0.5">{lp.reason}</div>
+                  <div className="font-mono text-[10px] text-[#8A9099] mt-0.5">
+                    New evidence: {lp.new_evidence_retrieved.join(', ') || 'none'}
+                  </div>
+                </div>
+                <div className="font-mono text-xs tabular-nums text-[#14F195]">
+                  {lp.confidence_before.toFixed(2)} → {lp.confidence_after.toFixed(2)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Programmatic Citation Verification Summary */}
       {citationVerification && (

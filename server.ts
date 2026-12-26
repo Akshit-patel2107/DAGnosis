@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,23 +11,30 @@ import {
   buildRedactedStructureView,
   CONFIRM_CONFIDENCE_THRESHOLD,
   countErrorLines,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  getBlockedWriteAttempts,
   getPromptHashes,
   inferArtifactType,
   maskSecrets,
+  MAX_HYPOTHESIS_LOOPS,
   normalizeTimestampUtc,
   parseUnifiedDiff,
   Pass1OutputSchema,
   Pass2OutputSchema,
   prefilterLargeArtifact,
   PROMPT_VERSION,
+  renderHtmlDossier,
   renderMarkdownDossier,
   renderModelConfigMarkdown,
+  renderProposedPatchDiff,
   repairJsonPayload,
+  retrieveSimilarPastIncidents,
   sanitizeAndQuarantine,
   SECURITY_PREAMBLE,
   SUPPORTED_GEMINI_MODELS,
   verifyAndRepairCitations,
 } from './src/lib/dagnosisEngine.ts';
+import { loadPlaybooks, selectPlaybookForDomain } from './src/lib/playbookRegistry.ts';
 import type {
   ApprovalPackage,
   AuditLogEntry,
@@ -35,6 +43,7 @@ import type {
   HumanApprovalGate,
   HumanDecision,
   Hypothesis,
+  HypothesisLoopRecord,
   IncidentSummary,
   InvestigationResponse,
   MissingEvidenceItem,
@@ -50,10 +59,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const REPO_ROOT = path.resolve(__dirname, 'dagnosis');
+const PLAYBOOKS_ROOT = path.resolve(__dirname, 'playbooks');
 const RUNTIME_INCIDENTS_ROOT = path.resolve(__dirname, 'runtime_incidents');
 const OUTPUTS_ROOT = path.resolve(__dirname, 'outputs');
 const STATE_FILE = path.join(OUTPUTS_ROOT, 'approval_state.json');
 const AUDIT_FILE = path.join(OUTPUTS_ROOT, 'approval_audit.jsonl');
+const PAST_INDEX_FILE = path.join(OUTPUTS_ROOT, 'past_incidents_index.jsonl');
 const ARCHIVED_RUN_FILE = path.join(OUTPUTS_ROOT, 'last_real_run.json');
 
 const BINARY_EXTENSIONS = new Set([
@@ -80,7 +91,6 @@ const MAX_FILE_BYTES = 1_500_000;
 const MAX_TOTAL_ZIP_BYTES = 6_000_000;
 const ISO_TS_RE = /\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\b/g;
 
-// Session-only in-memory runtime API key override (never written to disk or returned to clients)
 let runtimeApiKeyOverride: string | null = null;
 const modelCooldownUntil = new Map<string, number>();
 
@@ -91,6 +101,10 @@ function ensureDir(dir: string) {
 function safeErrorText(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : fallback;
   return maskSecrets(raw).masked;
+}
+
+function computeRawSha256(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
 function isLikelyTextContent(bufOrText: Uint8Array | string): boolean {
@@ -172,6 +186,47 @@ function appendAuditLog(entry: AuditLogEntry) {
   fs.appendFileSync(AUDIT_FILE, `${JSON.stringify(entry)}\n`, 'utf8');
 }
 
+function loadPastIncidentRecords(excludeIncidentId: string): Array<{
+  id: string;
+  file: string;
+  domain: string;
+  component: string;
+  content: string;
+}> {
+  if (!fs.existsSync(PAST_INDEX_FILE)) return [];
+  const out: Array<{ id: string; file: string; domain: string; component: string; content: string }> = [];
+  for (const line of fs.readFileSync(PAST_INDEX_FILE, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const rec = JSON.parse(line) as {
+        id: string;
+        file: string;
+        domain: string;
+        component: string;
+        content: string;
+      };
+      if (rec.id && rec.id !== excludeIncidentId) out.push(rec);
+    } catch {
+      // skip
+    }
+  }
+  return out;
+}
+
+function recordPastIncidentSummary(pkg: ApprovalPackage) {
+  ensureDir(OUTPUTS_ROOT);
+  const existing = loadPastIncidentRecords('');
+  if (existing.some((r) => r.id === pkg.incident_id)) return;
+  const entry = {
+    id: pkg.incident_id,
+    file: 'outputs/past_incidents_index.jsonl',
+    domain: pkg.classification.failure_domain,
+    component: pkg.classification.first_affected_component,
+    content: `${pkg.classification.failure_domain} ${pkg.classification.first_affected_component} ${pkg.diagnosis.root_cause}`.slice(0, 500),
+  };
+  fs.appendFileSync(PAST_INDEX_FILE, `${JSON.stringify(entry)}\n`, 'utf8');
+}
+
 function resolveConfined(baseDir: string, relativePath: string): string {
   const normalizedBase = path.resolve(baseDir);
   const candidate = path.resolve(normalizedBase, relativePath);
@@ -226,6 +281,7 @@ function readIncidentBundle(incidentId: string): {
   dagDef: Record<string, unknown> | null;
   artifacts: EvidenceArtifact[];
   quarantinedBlocks: string[];
+  rawByEvidenceId: Map<string, string>;
   toolCallCount: number;
 } {
   if (!/^[a-zA-Z0-9_-]+$/.test(incidentId)) {
@@ -246,14 +302,15 @@ function readIncidentBundle(incidentId: string): {
   let dagDef: Record<string, unknown> | null = null;
   const artifacts: EvidenceArtifact[] = [];
   const quarantinedBlocks: string[] = [];
+  const rawByEvidenceId = new Map<string, string>();
 
   entries.forEach((entry, idx) => {
     toolCallCount += 1;
     const safeFile = resolveConfined(incDir, entry.name);
     const raw = fs.readFileSync(safeFile, 'utf8');
     const evId = `EV-${String(idx + 1).padStart(3, '0')}`;
+    rawByEvidenceId.set(evId, raw);
 
-    // Content-based metadata and DAG detection (works regardless of filename)
     const trimmed = raw.trim();
     if (trimmed.startsWith('{')) {
       try {
@@ -272,11 +329,10 @@ function readIncidentBundle(incidentId: string): {
           }
         }
       } catch {
-        // Not valid JSON; treat as regular text artifact
+        // non-JSON text
       }
     }
 
-    // Deterministic large-log pre-filter preserves original line numbers and all error/diff/injection lines
     const prefiltered = prefilterLargeArtifact(raw, 16000);
     const sanitized = sanitizeAndQuarantine(prefiltered.compressedText, evId, entry.name);
     const sanitizedNumbered = sanitizeAndQuarantine(prefiltered.numberedLines, evId, entry.name);
@@ -331,12 +387,7 @@ function readIncidentBundle(incidentId: string): {
     quarantinedBlocks.push(sanitized.quarantinedText);
   });
 
-  return { meta, dagDef, artifacts, quarantinedBlocks, toolCallCount };
-}
-
-import crypto from 'node:crypto';
-function computeRawSha256(text: string): string {
-  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+  return { meta, dagDef, artifacts, quarantinedBlocks, rawByEvidenceId, toolCallCount };
 }
 
 function getEffectiveApiKey(headerKey?: string): string | null {
@@ -377,6 +428,7 @@ async function callGeminiStructured<T>(
     temperature: number;
     topP: number;
     seed: number;
+    maxOutputTokens?: number;
     validate: (rawObj: unknown) => T;
   },
 ): Promise<{ data: T; inputTokens: number; outputTokens: number; totalTokens: number; modelUsed: string }> {
@@ -401,6 +453,7 @@ async function callGeminiStructured<T>(
             temperature: opts.temperature,
             topP: opts.topP,
             seed: opts.seed,
+            maxOutputTokens: opts.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
             responseMimeType: 'application/json',
             responseSchema: opts.responseSchema,
           },
@@ -476,12 +529,15 @@ function runReadOnlyCodeAudit(): ReadOnlyCodeAudit {
     }
   }
 
+  const blockedLog = getBlockedWriteAttempts();
   return {
     passed: hits.length === 0,
     scannedFiles: scanned,
     forbiddenTargetMutations: hits,
+    blockedWriteAttempts: blockedLog.length,
+    blockedWriteLog: blockedLog,
     gatewayGuarantee:
-      'Investigated telemetry is opened strictly read-only with path confinement; zero shell execution, subprocesses, SSRF fetches, or infrastructure write/update/delete calls exist.',
+      'Investigated telemetry is opened strictly read-only with path confinement and write-attempt interceptor; zero shell execution, subprocesses, SSRF fetches, or infrastructure write/update/delete calls exist.',
     checkedAt: new Date().toISOString(),
   };
 }
@@ -522,7 +578,7 @@ function runPreflightHealthCheck(headerKey?: string): HealthCheckReport {
     readOnlyAudit: {
       ok: ro.passed,
       detail: ro.passed
-        ? `${ro.scannedFiles} core gateway/engine files verified clean`
+        ? `${ro.scannedFiles} core files clean · blocked writes: ${ro.blockedWriteAttempts}`
         : ro.forbiddenTargetMutations.join('; '),
     },
     maskingEngine: {
@@ -577,6 +633,15 @@ async function createApp() {
 
   app.get('/api/health', (req: Request, res: Response) => {
     res.json(runPreflightHealthCheck(req.header('x-gemini-api-key')));
+  });
+
+  app.get('/api/playbooks', (_req: Request, res: Response) => {
+    try {
+      const playbooks = loadPlaybooks(PLAYBOOKS_ROOT);
+      res.json({ playbooks, directory: 'playbooks/' });
+    } catch (err) {
+      res.status(500).json({ error: safeErrorText(err, 'Failed to load playbooks.') });
+    }
   });
 
   app.get('/api/runs/latest', (_req: Request, res: Response) => {
@@ -888,7 +953,7 @@ async function createApp() {
     }
   });
 
-  // 100% live multi-pass Gemini investigation pipeline — ZERO mock/offline fallback
+  // 100% live multi-pass Gemini investigation pipeline with Playbooks + Past Incidents + Hypothesis Loop-Back
   app.post('/api/investigate', async (req: Request, res: Response) => {
     const started = performance.now();
     try {
@@ -900,6 +965,9 @@ async function createApp() {
       const topP = Number.isFinite(Number(req.body?.topP))
         ? Math.max(0.1, Math.min(1, Number(req.body.topP)))
         : 0.95;
+      const maxTokens = Number.isFinite(Number(req.body?.maxTokens))
+        ? Math.max(1024, Math.min(16384, Number(req.body.maxTokens)))
+        : DEFAULT_MAX_OUTPUT_TOKENS;
       const requestedModel = String(req.body?.modelName ?? process.env.DAGNOSIS_MODEL ?? SUPPORTED_GEMINI_MODELS[0]).trim();
       const reviewerFeedback = maskSecrets(String(req.body?.feedback ?? '').trim()).masked;
 
@@ -917,7 +985,8 @@ async function createApp() {
         return;
       }
 
-      const { meta, dagDef, artifacts, quarantinedBlocks, toolCallCount } = readIncidentBundle(incidentId);
+      const { meta, dagDef, artifacts, quarantinedBlocks, rawByEvidenceId, toolCallCount } =
+        readIncidentBundle(incidentId);
       const stored = getGateState(incidentId);
       const effectiveGate: HumanApprovalGate = reviewerFeedback
         ? {
@@ -936,13 +1005,48 @@ async function createApp() {
       }
 
       const scaffold = buildPreLlmScaffold({ meta, dagDef, artifacts });
-      const { nodes, edges, causalChain, missingEvidence: preMissing, securityAudit } = scaffold;
+      const {
+        nodes,
+        edges,
+        causalChain,
+        missingEvidence: preMissing,
+        securityAudit,
+        alertGrouping,
+        firstAffectedComponent,
+        upstreamDependencies,
+        downstreamDependencies,
+      } = scaffold;
+
+      const playbooks = loadPlaybooks(PLAYBOOKS_ROOT);
+      const pastIncidentsMatched = retrieveSimilarPastIncidents(
+        artifacts,
+        loadPastIncidentRecords(incidentId),
+      );
       const auditLog = readAuditLog(incidentId);
       const validIds = new Set(artifacts.map((a) => a.evidence_id));
 
+      // PASS 1: Observe & Detect + Alert Grouping + Severity Justification + Competing Hypotheses
       const pass1Input = [
         `INCIDENT BUNDLE: "${incidentId}" (revision ${stored.revision})`,
         reviewerFeedback ? `REVIEWER FEEDBACK TO RE-CHECK: ${reviewerFeedback}` : '',
+        `PRE-COMPUTED ALERT GROUPING & FIRST AFFECTED COMPONENT:\n${JSON.stringify(
+          { firstAffectedComponent, alertGrouping, upstreamDependencies, downstreamDependencies },
+          null,
+          2,
+        )}`,
+        `AVAILABLE FAILURE-CLASS PLAYBOOKS:\n${JSON.stringify(
+          playbooks.map((p) => ({
+            id: p.id,
+            failure_domain: p.failure_domain,
+            display_name: p.display_name,
+            common_hypotheses: p.common_hypotheses,
+          })),
+          null,
+          2,
+        )}`,
+        pastIncidentsMatched.length > 0
+          ? `SIMILAR PAST INCIDENTS (source: past_incidents):\n${JSON.stringify(pastIncidentsMatched, null, 2)}`
+          : 'PAST INCIDENTS: None matched in bundle or historical index.',
         `PARSED ARTIFACT INDEX:\n${JSON.stringify(
           artifacts.map((a) => ({
             evidence_id: a.evidence_id,
@@ -992,7 +1096,26 @@ async function createApp() {
             ],
           },
           is_genuine_incident: { type: Type.BOOLEAN },
+          first_affected_component: { type: Type.STRING },
+          severity_justification: {
+            type: Type.OBJECT,
+            properties: {
+              business_impact: { type: Type.STRING },
+              sla_breach: { type: Type.STRING },
+              downstream_spread: { type: Type.STRING },
+              downstream_affected_count: { type: Type.INTEGER },
+              summary: { type: Type.STRING },
+            },
+            required: [
+              'business_impact',
+              'sla_breach',
+              'downstream_spread',
+              'downstream_affected_count',
+              'summary',
+            ],
+          },
           false_alarm_reason: { type: Type.STRING },
+          false_alarm_evidence_cited: { type: Type.STRING },
           baseline_anomaly_score: { type: Type.NUMBER },
           triage_summary: { type: Type.STRING },
           hypotheses: {
@@ -1022,7 +1145,10 @@ async function createApp() {
           'severity',
           'failure_domain',
           'is_genuine_incident',
+          'first_affected_component',
+          'severity_justification',
           'false_alarm_reason',
+          'false_alarm_evidence_cited',
           'baseline_anomaly_score',
           'triage_summary',
           'hypotheses',
@@ -1032,13 +1158,20 @@ async function createApp() {
       const p1 = await callGeminiStructured(ai, {
         preferredModel: requestedModel,
         input: pass1Input,
-        systemInstruction: `${SECURITY_PREAMBLE}\nSTAGE 1 & 2 (OBSERVE, DETECT & HYPOTHESIZE): Decide genuine incident vs false alarm strictly from metadata & evidence. Classify failure_domain and severity (P0..P3 or NONE). Generate at least 3 competing hypotheses (upstream root cause, downstream decoy alert, and maintenance/false-alarm or hybrid/secondary fault).`,
+        systemInstruction: `${SECURITY_PREAMBLE}\nSTAGE 1 & 2 (OBSERVE, DETECT & HYPOTHESIZE):
+1. Identify first_affected_component (earliest physical event_time node).
+2. Decide genuine incident vs false alarm strictly from metadata flags (cite exact maintenance/suppression metadata in false_alarm_evidence_cited, or state none exist).
+3. Justify severity P0-P3 across business_impact, sla_breach, and downstream_spread.
+4. Generate at least 3 competing hypotheses (upstream root cause, downstream decoy alert, and maintenance/false-alarm or hybrid fault).`,
         responseSchema: pass1Schema,
         temperature,
         topP,
         seed,
+        maxOutputTokens: maxTokens,
         validate: (obj) => Pass1OutputSchema.parse(obj),
       });
+
+      const activePlaybook = selectPlaybookForDomain(p1.data.failure_domain, playbooks);
 
       const pass2Schema = {
         type: Type.OBJECT,
@@ -1048,9 +1181,21 @@ async function createApp() {
             enum: ['CONFIRMED', 'PROBABLE', 'FALSE_ALARM', 'INSUFFICIENT_EVIDENCE'],
           },
           root_cause: { type: Type.STRING },
+          root_cause_breakdown: {
+            type: Type.OBJECT,
+            properties: {
+              what_went_wrong: { type: Type.STRING },
+              where: { type: Type.STRING },
+              why: { type: Type.STRING },
+              symptom_vs_underlying_cause: { type: Type.STRING },
+            },
+            required: ['what_went_wrong', 'where', 'why', 'symptom_vs_underlying_cause'],
+          },
           secondary_root_causes: { type: Type.ARRAY, items: { type: Type.STRING } },
           confidence: { type: Type.NUMBER },
           confidence_calibration_notes: { type: Type.STRING },
+          needs_deeper_investigation: { type: Type.BOOLEAN },
+          loop_reason: { type: Type.STRING },
           decoy_symptoms_eliminated: { type: Type.ARRAY, items: { type: Type.STRING } },
           cited_evidence: {
             type: Type.ARRAY,
@@ -1112,11 +1257,20 @@ async function createApp() {
           },
           remediation_summary: { type: Type.STRING },
           proposed_action: { type: Type.STRING },
+          target_repo: { type: Type.STRING },
+          target_file_or_config: { type: Type.STRING },
+          target_line_or_key: { type: Type.STRING },
+          recommended_action_type: {
+            type: Type.STRING,
+            enum: ['code', 'config', 'infra', 'permission', 'data_correction', 'wait', 'escalate'],
+          },
+          proposed_patch_diff: { type: Type.STRING },
           approval_owner_role: { type: Type.STRING },
           reversible: { type: Type.BOOLEAN },
           risk_level: { type: Type.STRING, enum: ['LOW', 'MEDIUM', 'HIGH'] },
           risks: { type: Type.ARRAY, items: { type: Type.STRING } },
           blast_radius: { type: Type.STRING },
+          impacted_components: { type: Type.ARRAY, items: { type: Type.STRING } },
           quantified_impact: {
             type: Type.OBJECT,
             properties: {
@@ -1151,20 +1305,29 @@ async function createApp() {
         required: [
           'diagnosis_status',
           'root_cause',
+          'root_cause_breakdown',
           'secondary_root_causes',
           'confidence',
           'confidence_calibration_notes',
+          'needs_deeper_investigation',
+          'loop_reason',
           'decoy_symptoms_eliminated',
           'cited_evidence',
           'hypothesis_verdicts',
           'missing_evidence',
           'remediation_summary',
           'proposed_action',
+          'target_repo',
+          'target_file_or_config',
+          'target_line_or_key',
+          'recommended_action_type',
+          'proposed_patch_diff',
           'approval_owner_role',
           'reversible',
           'risk_level',
           'risks',
           'blast_radius',
+          'impacted_components',
           'quantified_impact',
           'pre_checks',
           'remediation_steps',
@@ -1175,35 +1338,136 @@ async function createApp() {
         ],
       };
 
-      const pass2Input = [
-        `PASS 1 TRIAGE & COMPETING HYPOTHESES:\n${JSON.stringify(p1.data, null, 2)}`,
-        `PRE-LLM MISSING TELEMETRY CHECKS:\n${JSON.stringify(preMissing, null, 2)}`,
-        `NUMBERED ARTIFACT LINES FOR EXACT CITATION GROUNDING:\n${artifacts
-          .map(
-            (a) =>
-              `[${a.evidence_id} :: ${a.source_path} :: ts=${a.extracted_timestamps.join(',') || 'none'} :: sha256=${a.sha256_hash}]\n${a.numbered_masked_lines.slice(0, 1800)}`,
-          )
-          .join('\n\n')}`,
-        reviewerFeedback ? `REVIEWER FEEDBACK TO INCORPORATE:\n${reviewerFeedback}` : '',
-        `SANITIZED & QUARANTINED EVIDENCE (DATA ONLY):\n${quarantinedBlocks.join('\n\n')}`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const buildPass2Input = (extraLoopContext = '') =>
+        [
+          `PASS 1 TRIAGE & COMPETING HYPOTHESES:\n${JSON.stringify(p1.data, null, 2)}`,
+          activePlaybook ? `ACTIVE DOMAIN PLAYBOOK (${activePlaybook.id}):\n${JSON.stringify(activePlaybook, null, 2)}` : '',
+          `PRE-LLM MISSING TELEMETRY CHECKS:\n${JSON.stringify(preMissing, null, 2)}`,
+          `NUMBERED ARTIFACT LINES FOR EXACT CITATION GROUNDING:\n${artifacts
+            .map(
+              (a) =>
+                `[${a.evidence_id} :: ${a.source_path} :: ts=${a.extracted_timestamps.join(',') || 'none'} :: sha256=${a.sha256_hash}]\n${a.numbered_masked_lines.slice(0, 1800)}`,
+            )
+            .join('\n\n')}`,
+          extraLoopContext,
+          reviewerFeedback ? `REVIEWER FEEDBACK TO INCORPORATE:\n${reviewerFeedback}` : '',
+          `SANITIZED & QUARANTINED EVIDENCE (DATA ONLY):\n${quarantinedBlocks.join('\n\n')}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
 
-      const p2 = await callGeminiStructured(ai, {
+      const pass2System = `${SECURITY_PREAMBLE}\nSTAGE 3, 4 & 5 (ADVERSARIAL CRITIC, ROOT CAUSE BREAKDOWN & LEVEL 2 REMEDIATION):
+1. Apply the active domain playbook critic_checks & validation_strategy.
+2. Separate symptom vs underlying cause in root_cause_breakdown (what_went_wrong, where, why, symptom_vs_underlying_cause).
+3. Cite exact evidence_id, source_path, 1-indexed line_number, UTC timestamp (when present), and line_excerpt actually present above.
+4. Confirmation bar is ${CONFIRM_CONFIDENCE_THRESHOLD}. If evidence is thin/conflicting or telemetry absent, set diagnosis_status="INSUFFICIENT_EVIDENCE", keep confidence <= 0.42, set needs_deeper_investigation=true, and enumerate missing_evidence.
+5. Produce complete Level 2 non-applied remediation: target_repo, target_file_or_config, target_line_or_key, recommended_action_type, proposed_patch_diff (minimal unified diff or config snippet — NEVER applied), approval_owner_role, reversible, risks, impacted_components + quantified_impact, pre_checks, validation_approach (with numeric thresholds/SQL/dbt checks), rollback_plan, rollback_triggers, and rollback_considerations.`;
+
+      let p2 = await callGeminiStructured(ai, {
         preferredModel: requestedModel,
-        input: pass2Input,
-        systemInstruction: `${SECURITY_PREAMBLE}\nSTAGE 3, 4 & 5 (ADVERSARIAL CRITIC, EPISTEMIC DIAGNOSIS & LEVEL 2 REMEDIATION):
-1. Actively falsify weak or downstream decoy hypotheses using bitemporal order (event_time vs alert_time). Identify secondary_root_causes if hybrid faults exist.
-2. Cite exact evidence_id, source_path, 1-indexed line_number, UTC timestamp (when present), and line_excerpt actually present in the numbered artifacts above.
-3. Confirmation bar is ${CONFIRM_CONFIDENCE_THRESHOLD}. If essential logs/metrics/IAM/diffs are absent or conflicting, set diagnosis_status="INSUFFICIENT_EVIDENCE", keep confidence <= 0.42, and enumerate exact missing_evidence.
-4. Produce complete Level 2 advisory-only remediation: proposed_action, approval_owner_role, reversible boolean, risks, blast_radius + quantified_impact (tables, dags, services, dashboards, estimated_scope), pre_checks, ordered steps, validation_approach (exact telemetry/SQL/dbt checks), rollback_plan, rollback_triggers (exact numeric/error thresholds), and rollback_considerations.`,
+        input: buildPass2Input(),
+        systemInstruction: pass2System,
         responseSchema: pass2Schema,
         temperature,
         topP,
         seed,
+        maxOutputTokens: maxTokens,
         validate: (obj) => Pass2OutputSchema.parse(obj),
       });
+
+      let llmCalls = 2;
+      let totalInTok = p1.inputTokens + p2.inputTokens;
+      let totalOutTok = p1.outputTokens + p2.outputTokens;
+      let totalAllTok = p1.totalTokens + p2.totalTokens;
+      let extraToolReads = 0;
+      const loopHistory: HypothesisLoopRecord[] = [];
+      const loopTraceEntries: TraceEntry[] = [];
+
+      // PART 3 (#10): Real Diagnosis -> Investigation Hypothesis Loop-Back (max 2 loops)
+      while (
+        loopHistory.length < MAX_HYPOTHESIS_LOOPS &&
+        p2.data.diagnosis_status !== 'FALSE_ALARM' &&
+        (p2.data.confidence < CONFIRM_CONFIDENCE_THRESHOLD || p2.data.needs_deeper_investigation)
+      ) {
+        const loopId = loopHistory.length + 1;
+        const confBefore = Math.round(p2.data.confidence * 100) / 100;
+        const reason =
+          p2.data.loop_reason?.trim() ||
+          (p2.data.confidence < CONFIRM_CONFIDENCE_THRESHOLD
+            ? `Confidence ${confBefore.toFixed(2)} < ${CONFIRM_CONFIDENCE_THRESHOLD} confirmation threshold; querying deeper artifact windows.`
+            : 'Critic flagged thin/conflicting evidence; re-querying bundle.');
+
+        // Deterministically inspect deeper masked context beyond initial excerpt (up to 32KB)
+        const deeperLines: string[] = [];
+        const newEvidenceIds: string[] = [];
+        for (const art of artifacts) {
+          extraToolReads += 1;
+          const fullRaw = rawByEvidenceId.get(art.evidence_id) ?? '';
+          const deepPrefilter = prefilterLargeArtifact(fullRaw, 32000);
+          const deepSan = sanitizeAndQuarantine(deepPrefilter.numberedLines, art.evidence_id, art.source_path);
+          if (deepSan.maskedText.length > art.numbered_masked_lines.length || loopId === 1) {
+            newEvidenceIds.push(art.evidence_id);
+            deeperLines.push(`[LOOP_${loopId} DEEP READ :: ${art.evidence_id} (${art.source_path})]\n${deepSan.maskedText.slice(0, 3200)}`);
+          }
+        }
+
+        if (deeperLines.length === 0) break;
+
+        const loopCtx = [
+          `HYPOTHESIS LOOP-BACK #${loopId} (DIAGNOSE -> INVESTIGATE):`,
+          `Reason: ${reason}`,
+          `Previous Confidence: ${confBefore}`,
+          `Deeply Re-Queried Sanitized Artifacts:\n${deeperLines.join('\n\n')}`,
+        ].join('\n\n');
+
+        const nextP2 = await callGeminiStructured(ai, {
+          preferredModel: requestedModel,
+          input: buildPass2Input(loopCtx),
+          systemInstruction: pass2System,
+          responseSchema: pass2Schema,
+          temperature,
+          topP,
+          seed: seed + loopId,
+          maxOutputTokens: maxTokens,
+          validate: (obj) => Pass2OutputSchema.parse(obj),
+        });
+        llmCalls += 1;
+        totalInTok += nextP2.inputTokens;
+        totalOutTok += nextP2.outputTokens;
+        totalAllTok += nextP2.totalTokens;
+
+        const confAfter = Math.round(nextP2.data.confidence * 100) / 100;
+        const loopRec: HypothesisLoopRecord = {
+          loop_id: loopId,
+          from_stage: 'DIAGNOSE',
+          to_stage: 'INVESTIGATE',
+          reason,
+          new_evidence_retrieved: newEvidenceIds,
+          confidence_before: confBefore,
+          confidence_after: confAfter,
+          timestamp: new Date().toISOString(),
+        };
+        loopHistory.push(loopRec);
+        loopTraceEntries.push({
+          step_index: 4 + loopId,
+          timestamp: loopRec.timestamp,
+          stage: 'HYPOTHESIS_LOOP_BACK',
+          hypothesis_id: p1.data.hypotheses[0]?.hypothesis_id ?? null,
+          tool_called: `deep_artifact_requery + ai.models.generateContent(${nextP2.modelUsed})`,
+          sanitized_query: `loop_id=${loopId}, reason=${reason.slice(0, 120)}`,
+          evidence_ids_retrieved: newEvidenceIds,
+          critic_verdict: nextP2.data.diagnosis_status,
+          confidence_delta: Math.round((confAfter - confBefore) * 100) / 100,
+          loop_id: loopId,
+          from_stage: 'DIAGNOSE',
+          to_stage: 'INVESTIGATE',
+          notes: `Loop #${loopId}: confidence ${confBefore.toFixed(2)} -> ${confAfter.toFixed(2)} (${reason})`,
+        });
+        p2 = nextP2;
+
+        // If deeper evidence still did not resolve gaps, do not keep spinning
+        if (Math.abs(confAfter - confBefore) < 0.03 && confAfter < CONFIRM_CONFIDENCE_THRESHOLD) break;
+      }
 
       const combinedMissing: MissingEvidenceItem[] = [
         ...preMissing,
@@ -1252,22 +1516,33 @@ async function createApp() {
         estimated_minutes: Math.max(1, Number(s.estimated_minutes) || 10),
       }));
 
-      const totalInTok = p1.inputTokens + p2.inputTokens;
-      const totalOutTok = p1.outputTokens + p2.outputTokens;
-      const totalAllTok = p1.totalTokens + p2.totalTokens;
       const latencyMs = Math.round((performance.now() - started) * 100) / 100;
+      const maskedPatch = maskSecrets(p2.data.proposed_patch_diff).masked;
 
       const finalPkg: ApprovalPackage = {
-        schema_version: '2.2.0',
+        schema_version: '2.3.0',
         incident_id: incidentId,
         revision: stored.revision,
         generated_at: new Date().toISOString(),
         analysis_mode: 'GEMINI_LIVE_STRUCTURED',
+        playbook_used: activePlaybook ? `${activePlaybook.id} (${activePlaybook.source_file})` : 'other_unseen',
+        one_screen_summary: {
+          what_broke: maskSecrets(p2.data.root_cause_breakdown.what_went_wrong).masked,
+          where: maskSecrets(p2.data.root_cause_breakdown.where).masked,
+          why: maskSecrets(p2.data.root_cause_breakdown.why).masked,
+          what_to_change: `${p2.data.recommended_action_type}: ${maskSecrets(p2.data.proposed_action).masked}`,
+          confidence: verification.confidence,
+          status: verification.status,
+        },
         classification: {
           is_genuine_incident: p1.data.is_genuine_incident,
           severity: p1.data.severity,
           failure_domain: p1.data.failure_domain,
+          first_affected_component: p1.data.first_affected_component || firstAffectedComponent,
+          alert_grouping: alertGrouping,
+          severity_justification: p1.data.severity_justification,
           false_alarm_reason: p1.data.false_alarm_reason || null,
+          false_alarm_evidence_cited: p1.data.false_alarm_evidence_cited,
           maintenance_window_active: Boolean(meta.maintenance_window_active),
           suppression_matched: Boolean(meta.suppression_matched),
           baseline_anomaly_score: Math.max(0, Math.min(1, p1.data.baseline_anomaly_score)),
@@ -1276,14 +1551,24 @@ async function createApp() {
         diagnosis: {
           status: verification.status,
           root_cause: maskSecrets(p2.data.root_cause).masked,
+          root_cause_breakdown: {
+            what_went_wrong: maskSecrets(p2.data.root_cause_breakdown.what_went_wrong).masked,
+            where: maskSecrets(p2.data.root_cause_breakdown.where).masked,
+            why: maskSecrets(p2.data.root_cause_breakdown.why).masked,
+            symptom_vs_underlying_cause: maskSecrets(p2.data.root_cause_breakdown.symptom_vs_underlying_cause).masked,
+          },
           secondary_root_causes: p2.data.secondary_root_causes.map((s) => maskSecrets(s).masked),
           confidence: verification.confidence,
           confidence_calibration_notes: `${maskSecrets(p2.data.confidence_calibration_notes).masked} [Citation Verifier: ${verification.report.verified_count}/${verification.report.total_submitted} verified, ${verification.report.repaired_count} repaired, ${verification.report.unverified_removed} removed.]`,
+          upstream_dependencies: upstreamDependencies,
+          downstream_dependencies: downstreamDependencies,
           causal_chain: causalChain,
           supporting_evidence: verification.verifiedCitations,
+          past_incidents_cited: pastIncidentsMatched,
           decoy_symptoms_eliminated: p2.data.decoy_symptoms_eliminated,
           missing_evidence: verification.missingEvidence,
           citation_verification: verification.report,
+          loop_history: loopHistory,
         },
         hypotheses: mergedHypotheses,
         causal_graph_nodes: nodes,
@@ -1291,11 +1576,22 @@ async function createApp() {
         remediation: {
           summary: maskSecrets(p2.data.remediation_summary).masked,
           proposed_action: maskSecrets(p2.data.proposed_action).masked,
+          target_repo: p2.data.target_repo,
+          target_file_or_config: p2.data.target_file_or_config,
+          target_line_or_key: p2.data.target_line_or_key,
+          recommended_action_type: p2.data.recommended_action_type,
+          proposed_patch: {
+            target_file: p2.data.target_file_or_config,
+            diff_or_snippet: maskedPatch,
+            applied: false,
+            status: 'PROPOSED — NOT APPLIED',
+          },
           approval_owner_role: p2.data.approval_owner_role || 'On-Call SRE',
           reversible: Boolean(p2.data.reversible),
           risk_level: p2.data.risk_level,
           risks: p2.data.risks.map((r) => maskSecrets(r).masked),
           blast_radius: maskSecrets(p2.data.blast_radius).masked,
+          impacted_components: p2.data.impacted_components,
           quantified_impact: p2.data.quantified_impact,
           pre_checks: p2.data.pre_checks.map((p) => maskSecrets(p).masked),
           steps: finalSteps,
@@ -1303,7 +1599,7 @@ async function createApp() {
           rollback_plan: maskSecrets(p2.data.rollback_plan).masked,
           rollback_triggers: p2.data.rollback_triggers.map((rt) => maskSecrets(rt).masked),
           rollback_considerations: p2.data.rollback_considerations.map((rc) => maskSecrets(rc).masked),
-          read_only_guarantee: 'Advisory only — zero write, update, delete, or shell calls executed against any system.',
+          read_only_guarantee: 'Advisory only — zero write, update, delete, restart, or shell calls executed against any system.',
         },
         security_audit: securityAudit,
         human_gate: effectiveGate,
@@ -1318,43 +1614,46 @@ async function createApp() {
         temperature,
         top_p: topP,
         seed,
+        max_tokens: maxTokens,
+        retry_policy: `2 attempts/model with 450-650ms jitter backoff; automatic 404/429 failover across ${SUPPORTED_GEMINI_MODELS.join(' -> ')}; zero offline fallback.`,
         prompt_version: PROMPT_VERSION,
         prompt_hashes: getPromptHashes(),
         input_tokens: totalInTok,
         output_tokens: totalOutTok,
         total_tokens: totalAllTok || totalInTok + totalOutTok,
-        llm_call_count: 2,
-        tool_call_count: toolCallCount + 3,
-        external_services: ['@google/genai (Live Structured Reasoning · 2-pass)'],
+        llm_call_count: llmCalls,
+        tool_call_count: toolCallCount + 3 + extraToolReads,
+        loop_count: loopHistory.length,
+        external_services: ['@google/genai (Live Structured Reasoning)'],
         total_latency_ms: latencyMs,
         timestamp: new Date().toISOString(),
       };
 
       const nowIso = new Date().toISOString();
-      const finalTrace: TraceEntry[] = [
+      const baseTrace: TraceEntry[] = [
         {
           step_index: 1,
           timestamp: nowIso,
           stage: 'OBSERVE_AND_MASK',
           hypothesis_id: null,
           tool_called: 'read_only_gateway.ingest_and_sanitize',
-          sanitized_query: `files=${artifacts.length}`,
+          sanitized_query: `files=${artifacts.length}, grouped_alerts=${alertGrouping.correlated_alert_count}`,
           evidence_ids_retrieved: artifacts.map((a) => a.evidence_id),
           critic_verdict: finalPkg.classification.severity,
           confidence_delta: 0,
-          notes: `Masked ${securityAudit.total_secrets_redacted} secret/PII item(s); quarantined ${securityAudit.prompt_injections_quarantined} injection artifact(s).`,
+          notes: `Masked ${securityAudit.total_secrets_redacted} secret/PII item(s); quarantined ${securityAudit.prompt_injections_quarantined} injection artifact(s); blocked_writes=${securityAudit.blocked_write_attempts}.`,
         },
         {
           step_index: 2,
           timestamp: nowIso,
-          stage: 'CAUSAL_GRAPH_BUILD',
+          stage: 'CAUSAL_GRAPH_AND_PAST_INCIDENTS',
           hypothesis_id: null,
-          tool_called: 'dagnosisEngine.buildCausalGraphFromDag',
-          sanitized_query: `nodes=${nodes.length}, edges=${edges.length}`,
+          tool_called: 'dagnosisEngine.buildCausalGraphFromDag + retrieveSimilarPastIncidents',
+          sanitized_query: `nodes=${nodes.length}, edges=${edges.length}, past_matches=${pastIncidentsMatched.length}`,
           evidence_ids_retrieved: nodes.flatMap((n) => n.evidence_ids).filter((v, i, a) => a.indexOf(v) === i),
           critic_verdict: null,
           confidence_delta: 0.25,
-          notes: `Computed Brandes betweenness centrality, degrees, and UTC temporal ranks across ${nodes.length} node(s).`,
+          notes: `First affected: ${firstAffectedComponent}; matched playbook: ${finalPkg.playbook_used}.`,
         },
         {
           step_index: 3,
@@ -1380,8 +1679,9 @@ async function createApp() {
           confidence_delta: Math.round((verification.confidence - 0.45) * 100) / 100,
           notes: `Adversarial critic completed; ${verification.missingEvidence.length} missing telemetry item(s).`,
         },
+        ...loopTraceEntries,
         {
-          step_index: 5,
+          step_index: 5 + loopTraceEntries.length,
           timestamp: nowIso,
           stage: 'CITATION_VERIFIER_AND_HUMAN_GATE',
           hypothesis_id: null,
@@ -1395,16 +1695,20 @@ async function createApp() {
       ];
 
       const markdown = renderMarkdownDossier(finalPkg, finalUsage);
-      const jsonl = finalTrace.map((t) => JSON.stringify(t)).join('\n');
+      const htmlReport = renderHtmlDossier(finalPkg, finalUsage);
+      const proposedPatchDiff = renderProposedPatchDiff(finalPkg);
+      const jsonl = baseTrace.map((t) => JSON.stringify(t)).join('\n');
       const modelConfigMarkdown = renderModelConfigMarkdown(finalUsage);
 
       const responsePayload: InvestigationResponse = {
         package: finalPkg,
         usage: finalUsage,
-        trace: finalTrace,
+        trace: baseTrace,
         artifacts,
         auditLog,
         markdown,
+        htmlReport,
+        proposedPatchDiff,
         jsonl,
         modelConfigMarkdown,
       };
@@ -1412,10 +1716,13 @@ async function createApp() {
       ensureDir(OUTPUTS_ROOT);
       fs.writeFileSync(path.join(OUTPUTS_ROOT, 'approval_package.json'), JSON.stringify(finalPkg, null, 2), 'utf8');
       fs.writeFileSync(path.join(OUTPUTS_ROOT, 'approval_package.md'), markdown, 'utf8');
+      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'approval_package.html'), htmlReport, 'utf8');
+      fs.writeFileSync(path.join(OUTPUTS_ROOT, 'proposed_patch.diff'), proposedPatchDiff, 'utf8');
       fs.writeFileSync(path.join(OUTPUTS_ROOT, 'reasoning_trace.jsonl'), jsonl, 'utf8');
       fs.writeFileSync(path.join(OUTPUTS_ROOT, 'usage_declaration.json'), JSON.stringify(finalUsage, null, 2), 'utf8');
       fs.writeFileSync(path.join(OUTPUTS_ROOT, 'MODEL_CONFIG.md'), modelConfigMarkdown, 'utf8');
       fs.writeFileSync(ARCHIVED_RUN_FILE, JSON.stringify(responsePayload, null, 2), 'utf8');
+      recordPastIncidentSummary(finalPkg);
 
       res.json(responsePayload);
     } catch (err) {
@@ -1441,6 +1748,10 @@ async function createApp() {
         ...f,
         path: `dagnosis/${f.path}`,
       }));
+      const playbookFiles = collectFilesRecursive(PLAYBOOKS_ROOT, PLAYBOOKS_ROOT).map((f) => ({
+        ...f,
+        path: `playbooks/${f.path}`,
+      }));
       const rootDocs = [
         'README.md',
         'SUBMISSION.md',
@@ -1454,6 +1765,7 @@ async function createApp() {
         'cli.ts',
         'server.ts',
         'src/lib/dagnosisEngine.ts',
+        'src/lib/playbookRegistry.ts',
         'src/lib/syntheticGenerator.ts',
       ]
         .filter((rel) => fs.existsSync(path.join(__dirname, rel)))
@@ -1465,7 +1777,7 @@ async function createApp() {
             extension: path.extname(rel).toLowerCase() || '.md',
           };
         });
-      res.json({ root: 'workspace', files: [...rootDocs, ...pythonFiles] });
+      res.json({ root: 'workspace', files: [...rootDocs, ...playbookFiles, ...pythonFiles] });
     } catch (err) {
       res.status(500).json({ error: safeErrorText(err, 'Failed to read repository tree.') });
     }
